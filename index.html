@@ -2,7 +2,7 @@
 <html lang="en-ZA" class="admin">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-cHwEwoh0zOmba/OdBrXoiw+6gUlzHHsNsqjj8ucEisc=' 'sha256-oruM1XfHdOAKNuU235uhKONhYvU4jwd1FWeO36aT5Fw=' 'sha256-/PxUAsVI+LxdNg+wwzjS3emDczyvbJujAFqotK2pk0s=' https://cdn.jsdelivr.net/npm/three@0.160.1/build/three.min.js https://unpkg.com/three@0.160.1/build/three.min.js; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https://vdjuukmgxedhvjjzppmc.supabase.co; connect-src https://vdjuukmgxedhvjjzppmc.supabase.co; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-cHwEwoh0zOmba/OdBrXoiw+6gUlzHHsNsqjj8ucEisc=' 'sha256-9a+zb8PLwNh6UcEFeyjevOTLhLsnf7jFoERQ5Me1HcQ=' 'sha256-/PxUAsVI+LxdNg+wwzjS3emDczyvbJujAFqotK2pk0s=' https://cdn.jsdelivr.net/npm/three@0.160.1/build/three.min.js https://unpkg.com/three@0.160.1/build/three.min.js; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https://vdjuukmgxedhvjjzppmc.supabase.co; connect-src https://vdjuukmgxedhvjjzppmc.supabase.co; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Gooner Prints admin</title>
 <meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -688,7 +688,7 @@ const state = {
   who: { kid: "", name: "", phone: "", ok: false, how: "collect", street: "", suburb: "", town: "", code: "" }
 };
 const rq = state.rq, dd = state.dd;
-/* Remembered on this device: cart, doodle, idea. The grown-up's details never are. */
+/* Remembered on this device: cart, doodle, idea. Their details never are. */
 let saveT; const save = () => { clearTimeout(saveT); saveT = setTimeout(() => { const { who, ...rest } = state; store.set(KEY, JSON.stringify(rest)); }, 250); window.claude?.hot?.snapshot?.(() => ({ s: state })); };
 
 /* ---------- sound: little stepper motors (and a buzz on phones that can) ---------- */
@@ -781,7 +781,7 @@ const unpackDoodle = s => { const a = unb64(s), old = a[0] === 1; if (!old && a[
 /* ---------- messages to the shop, and paying ---------- */
 const ready = () => !SHOP.testing, chat = () => !!SHOP.whatsapp, plain = t => t.replace(/\u00a0/g, " ");
 const address = () => [state.who.street, state.who.suburb, state.who.town, state.who.code].map(s => s.trim()).filter(Boolean).join(", ");
-const fromLine = () => `For ${state.who.kid.trim().split(/\s+/)[0]}, from ${state.who.name.trim()}, ${state.who.phone.trim()}`;
+const fromLine = () => `For ${state.who.kid.trim().split(/\s+/)[0]}, from ${state.who.name.trim()}. Number: ${state.who.phone.trim()}`;
 let ref = null, rqRef = null;
 const orderText = () => [`Hi ${SHOP.name}! Order ${ref}`, ...state.cart.map(l => `${l.qty} x ${PROD[l.id].name} (${describe(l)}): ${R(priceOf(l))}`), cut(subtotal()) ? `Discount: -${R(cut(subtotal()))}` : "", state.who.how === "deliver" ? `Delivery: ${R(SHOP.delivery)}` : "Collecting", `Total: ${R(total())}`, fromLine(), state.who.how === "deliver" ? `Deliver to: ${address()}` : ""].filter(Boolean).join("\n");
 const rqText = () => { const q = quote(); return [`Hi ${SHOP.name}! Build request ${rqRef}`,
@@ -791,13 +791,13 @@ const rqText = () => { const q = quote(); return [`Hi ${SHOP.name}! Build reques
   `Estimate: ${R(q.total)} (${R(q.print)} printing + ${R(q.fee)} design fee${q.off ? `, minus ${R(q.off)} discount` : ""})`, fromLine()].filter(Boolean).join("\n"); };
 const shareText = () => `Can we get this from ${SHOP.name}? It's ${R(subtotal())}.\n` + state.cart.map(l => `${l.qty} x ${PROD[l.id].name} (${describe(l)})`).join("\n");
 const waLink = (text, to = SHOP.whatsapp.replace(/\D/g, "")) => `https://wa.me/${to}?text=${encodeURIComponent(plain(text))}`;
-/* what is missing from the grown-up's details, in words */
+/* what is missing from their details, in words */
 const problems = withAddress => {
   const w = state.who, out = {}, d = w.phone.replace(/[^\d+]/g, "");
   if (!w.kid.trim()) out.kid = "Add the kid's first name.";
   if (w.name.trim().length < 2) out.name = "Add the adult's name.";
   if (!w.ok) out.ok = "The adult needs to tick this.";
-  if (!/^(0\d{9}|\+?27\d{9}|\+\d{9,15})$/.test(d)) out.phone = "That number doesn't look right. Use 10 digits, like 082 555 0123.";
+  if (!/^(0\d{9}|\+?27\d{9}|\+\d{9,15})$/.test(d)) out.phone = d ? "That number doesn't look right. Use 10 digits, like 082 555 0123." : "Add the number you'd like to use.";
   if (withAddress && w.how === "deliver") { if (w.street.trim().length < 4) out.street = "Add the street and number."; if (w.town.trim().length < 2) out.town = "Add the town."; if (!/^\d{4}$/.test(w.code.trim())) out.code = "Postal codes have 4 digits."; }
   return out;
 };
@@ -921,19 +921,19 @@ const hm = d => d.toLocaleTimeString("en-ZA", { hour: "2-digit", minute: "2-digi
 const ago = t => { const d = new Date(t), m = (Date.now() - d) / 6e4, today = new Date(); return m < 1.5 ? "just now" : m < 60 ? Math.floor(m) + " min ago" : d.toDateString() === today.toDateString() ? "today " + hm(d) : m < 9000 ? d.toLocaleDateString("en-ZA", { weekday: "long" }) + " " + hm(d) : d.toLocaleDateString("en-ZA", { day: "numeric", month: "short" }); };
 const day = s => new Date(s + "T12:00").toLocaleDateString("en-ZA", { day: "numeric", month: "long" });
 const HOW = { draw: "Doodle", words: "Idea to design", file: "Their 3D file", link: "Design from a link" };
-const nameOf = o => o.kid || (o.wiped ? "Details removed" : ""), adult = o => o.name.trim().split(/\s+/)[0];
+const nameOf = o => o.kid || (o.wiped ? "Details removed" : "");
 const sumOf = o => o.kind === "build" ? (o.build.qty > 1 ? o.build.qty + " x " : "") + HOW[o.build.how] : o.items.map(i => (i.qty > 1 ? i.qty + " x " : "") + i.name).join(", ");
 const intl = p => { const d = p.replace(/[^\d]/g, ""); return d.startsWith("0") ? "27" + d.slice(1) : d; };
 const wa = (o, text) => `https://wa.me/${intl(o.phone)}?text=${encodeURIComponent(plain(text))}`;
 const orderLink = o => `${shopUrl()}#order-${o.key}`;
 const thing = o => o.kind === "build" ? "custom print" : "order";
 const TELL = {
-  price: o => `Hi ${adult(o)}, it's ${SHOP.name}. We can make ${o.kid}'s ${thing(o)}, and it comes to ${R(o.total)}.${o.cash ? " You pay in cash at school when you get it." : ""} Everything is on this page${SHOP.pay && !o.cash ? ", and you can pay on there too" : ""}:\n${orderLink(o)}`,
-  paid: o => `Hi ${adult(o)}, thanks, we've got the payment for ${o.kid}'s ${thing(o)} ${o.ref}. You can follow it here:\n${orderLink(o)}`,
-  printing: o => `Hi ${adult(o)}, ${o.kid}'s ${thing(o)} ${o.ref} is on the printer. You can follow it here:\n${orderLink(o)}`,
-  ready: o => `Hi ${adult(o)}, ${o.kid}'s ${thing(o)} ${o.ref} is ready. ${o.deliver ? "When would suit you for us to drop it off?" : o.cash && !o.paid_at ? `It's ${R(o.total)}, to pay in cash at school.` : "When and where would suit you to collect it?"}`,
-  cant: o => `Hi ${adult(o)}, it's ${SHOP.name}. Sorry, we can't make ${o.kid}'s ${thing(o)} ${o.ref}.${o.reply ? " " + (/[.!?]$/.test(o.reply) ? o.reply : o.reply + ".") : ""} ${o.paid_at ? "We'll sort out the money with you." : "Nobody was charged."}\n${orderLink(o)}`,
-  hello: o => `Hi ${adult(o)}, it's ${SHOP.name} about ${o.kid}'s ${thing(o)} ${o.ref}. `
+  price: o => `Hi, it's ${SHOP.name}. We can make ${o.kid}'s ${thing(o)}, and it comes to ${R(o.total)}.${o.cash ? " You pay in cash at school when you get it." : ""} Everything is on this page${SHOP.pay && !o.cash ? ", and you can pay on there too" : ""}:\n${orderLink(o)}`,
+  paid: o => `Hi, it's ${SHOP.name}. Thanks, we've got the payment for ${o.kid}'s ${thing(o)} ${o.ref}. You can follow it here:\n${orderLink(o)}`,
+  printing: o => `Hi, it's ${SHOP.name}. ${o.kid}'s ${thing(o)} ${o.ref} is on the printer. You can follow it here:\n${orderLink(o)}`,
+  ready: o => `Hi, it's ${SHOP.name}. ${o.kid}'s ${thing(o)} ${o.ref} is ready. ${o.deliver ? "When would suit you for us to drop it off?" : o.cash && !o.paid_at ? `It's ${R(o.total)}, to pay in cash at school.` : "When and where would suit you to collect it?"}`,
+  cant: o => `Hi, it's ${SHOP.name}. Sorry, we can't make ${o.kid}'s ${thing(o)} ${o.ref}.${o.reply ? " " + (/[.!?]$/.test(o.reply) ? o.reply : o.reply + ".") : ""} ${o.paid_at ? "We'll sort out the money with you." : "Nobody was charged."}\n${orderLink(o)}`,
+  hello: o => `Hi, it's ${SHOP.name} about ${o.kid}'s ${thing(o)} ${o.ref}. `
 };
 const owes = o => !o.paid_at && !["cancelled"].includes(o.status) && !(o.kind === "build" && !o.quoted);
 
@@ -985,7 +985,7 @@ async function move(o, to) {
   const was = o.status; o.status = to; soft(); beep(to === "done" ? "done" : "pick"); try { keepOrder(await run("set_order", { p_id: o.id, p: { status: to } })); } catch { o.status = was; }
   if (phone() && now.r === "orders") stage = to; soft(); const n = D.orders.find(x => x.id === o.id); if (n && !n.wiped && LINE.indexOf(to) > LINE.indexOf(was) && ["paid", "printing", "ready"].includes(to)) tellThem(n, to);
 }
-const tellThem = (o, k) => { const t = TELL[k](o); sheet(`<h2>${{ price: `Send the price to ${esc(adult(o))}`, paid: `Say thanks to ${esc(adult(o))}?`, printing: `Tell ${esc(adult(o))} it's printing?`, ready: `Tell ${esc(adult(o))} it's ready`, cant: `Tell ${esc(adult(o))} you can't make it` }[k]}</h2><p class="msg">${esc(t)}</p><div class="pair"><button class="slab white" type="button" data-do="shut">Not now</button><a class="slab" href="${esc(wa(o, t))}" target="_blank" rel="noopener" data-do="sent">WhatsApp</a></div>`); };
+const tellThem = (o, k) => { const t = TELL[k](o); sheet(`<h2>${{ price: `Send them the price`, paid: `Say thanks?`, printing: `Tell them it's printing?`, ready: `Tell them it's ready`, cant: `Tell them you can't make it` }[k]}</h2><p class="msg">${esc(t)}</p><div class="pair"><button class="slab white" type="button" data-do="shut">Not now</button><a class="slab" href="${esc(wa(o, t))}" target="_blank" rel="noopener" data-do="sent">WhatsApp</a></div>`); };
 
 /* ---------- home: the shop at a glance, and what to do next ---------- */
 const poss = n => n ? n + (/s$/i.test(n) ? "'" : "'s") : "this";
@@ -1087,7 +1087,7 @@ const SETS = {
   colours: ["spool", "Colours", () => { const o = D.shop.filament.filter(f => f.out).length; return `${D.shop.filament.length - o} in stock${o ? `, ${o} out` : ""}`; }, "filament spools stock colour", () => `<p>Tap one when the spool runs out. It disappears from the shop until you tap it again.</p><div class="reels2">${D.shop.filament.map(f => `<button type="button" data-do="reel" data-id="${esc(f.id)}" aria-pressed="${!f.out}" class="${f.out ? "gone" : ""}"><span class="spool" style="--s:${esc(f.hex)};--sd:${shade(f.hex, 0.8)}"></span>${esc(f.name)}${f.out ? "<small>None left</small>" : ""}</button>`).join("")}</div><div class="addcol"><input id="colName" maxlength="18" placeholder="New colour" aria-label="Name of the new colour"><input id="colHex" type="color" value="#00C2A8" aria-label="Pick the colour"><button class="slab small" type="button" data-do="addCol">Add</button></div>`],
   prices: ["make", "Custom prices", () => `From ${R(Math.min(...D.shop.sizes.map(z => z.price)))}`, "price fee size design cost custom", () => `<h2>What a custom print costs</h2><div class="sizes">${D.shop.sizes.map((z, i) => `<div class="size"><input data-set="sizes.${i}.name" maxlength="16" aria-label="Name of size ${i + 1}" value="${esc(z.name)}"><label class="unit">${unit(`sizes.${i}.cm`, z.cm, 1, `Size ${i + 1} in cm`)}</label><label class="unit r">${unit(`sizes.${i}.price`, z.price, 0, `Price of size ${i + 1}`)}</label></div>`).join("")}</div><h2>Added on top</h2><div class="rows"><label>They only describe it<span class="unit r">${unit("fees.idea", D.shop.fees.idea)}</span></label><label>They draw it, or send a file or link<span class="unit r">${unit("fees.design", D.shop.fees.design)}</span></label></div>`],
   deliver: ["pin", "Delivery", () => D.shop.deliver ? `On, ${R(D.shop.delivery)}` : "Off, they collect", "delivery deliver drop off address collect", () => `${sw("deliver", !!D.shop.deliver, "Deliver orders")}<p>${D.shop.deliver ? "People can pick delivery when they check out, and give an address." : "It's off, so everyone collects their order and the shop doesn't ask for an address. Switch it on when you want to deliver."}</p>${D.shop.deliver ? `<div class="rows"><label>What delivery costs<span class="unit r">${unit("delivery", D.shop.delivery)}</span></label></div>` : ""}`],
-  number: ["chat", "Shop's WhatsApp", () => num() || "Not set yet", "phone number whatsapp message contact owner", () => `<p class="bignum">${esc(num() || "No number yet")}</p><p>Customers message this number about their orders. It's on the shop for anyone to see, so use your mom or dad's number, not your own.</p><button class="slab" type="button" data-do="number">${num() ? "Change it" : "Add a number"}</button>`],
+  number: ["chat", "Shop's WhatsApp", () => num() || "Not set yet", "phone number whatsapp message contact owner", () => `<p class="bignum">${esc(num() || "No number yet")}</p><p>What number would you prefer to use? It shows on the shop.</p><button class="slab" type="button" data-do="number">${num() ? "Change it" : "Add a number"}</button>`],
   pay: ["card", "Paying", () => [D.shop.pay ? (yoco?.mode === "live" ? "Card" : "Card (practice)") : "", D.shop.cash ? "cash at school" : ""].filter(Boolean).join(" and ").replace(/^c/, "C") || "Off", "yoco money card pay cash school", () => `${sw("pay", !!D.shop.pay, "Take card payments with Yoco")}<p>${yoco ? yoco.mode === "live" ? "Yoco is connected. The money goes to the Yoco account." : yoco.own ? "This is a Yoco test key. Nobody gets charged." : "It's on the practice key: the pay page works, but no money moves. For real money, someone over 18 opens a Yoco account, and its secret key goes into Supabase." : "Checking Yoco..."}</p>${sw("cash", !!D.shop.cash, "Let people pay at school in cash")}<p>${D.shop.cash ? "They tick it when they check out, and their order still goes in. Mark it paid when you get the cash." : "Off, so nobody sees the cash tick box."}</p>`],
   live: ["flask", "Test mode", () => D.shop.testing !== false ? "On" : "Off, orders are real", "test live open real sample", () => `${D.shop.testing !== false ? `<section class="card golive">${checklist()}</section>` : `<p><b>The shop is open for real orders.</b> They count as money, and customers can be charged.</p><button class="slab white" type="button" data-do="goback">Go back to test mode</button>`}${sw("sampleNote", !!D.shop.sampleNote, "Say these are sample prints and prices")}`],
   people: ["people", "Who can get in", () => D.staff.length === 1 ? "Only you" : `${D.staff.length} people`, "login password invite add someone cousin", () => `<ul class="people">${D.staff.map(p => `<li><span><b>${esc(p.name)}</b>Username: ${esc(userOf(p) === p.name.toLowerCase() ? p.name : userOf(p))}</span>${p.id === D.me.id ? "<em>You</em>" : `<button class="link" type="button" data-do="repass" data-id="${p.id}">New password</button><button class="link" type="button" data-do="unstaff" data-id="${p.id}">Remove</button>`}</li>`).join("")}${D.invites.map(i => `<li class="wait"><span><b>${esc(i.name)}</b>${i.reset ? "New password link" : "Invited"}, works until ${ago(i.expires).replace(/ \d\d:\d\d$/, "")}</span></li>`).join("")}</ul><button class="slab" type="button" data-do="invite">${icon("plus")}Add someone</button>`],
@@ -1159,7 +1159,7 @@ const DO = {
   async sign() { const open = D.shop.open === false; await saveSet({ open }, ""); beep(open ? "done" : "pick"); $$(".flipsign").forEach(f => f.classList.toggle("shut", !open)); setTimeout(() => soft(true), calm ? 0 : 620); },
   async reel(e, b) { const l = D.shop.filament.map(f => f.id === b.dataset.id ? { ...f, out: !f.out } : f); if (l.every(f => f.out)) { beep("no"); return toast("Keep at least one colour"); } beep("pick"); await saveSet({ filament: l }, ""); soft(); },
   async addCol() { const n = $("#colName").value.trim(), hex = $("#colHex").value; if (!n) { beep("no"); return $("#colName").focus(); } const id = n.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "colour"; if (D.shop.filament.some(f => f.id === id)) { beep("no"); return toast("You already have that one"); } await saveSet({ filament: [...D.shop.filament, { id, name: n, hex }] }, `${n} is on the shelf`); $("#colName").blur(); soft(); },
-  async number() { let n = await askText("The shop's WhatsApp", "It's on the shop for anyone to see, so use your mom or dad's number.", "Number", D.shop.whatsapp ? "0" + D.shop.whatsapp.replace(/^27/, "") : "", "Save", "tel"); if (n === null) return; const d = intl(n); if (!/^\d{9,15}$/.test(d)) { beep("no"); return toast(OOPS.bad_number); } try { await saveSet({ whatsapp: d }); } catch (e) { if (e.code !== "password_again") return; if (await again()) await saveSet({ whatsapp: d }); } soft(); },
+  async number() { let n = await askText("What number would you prefer to use?", "It shows on the shop.", "Number", D.shop.whatsapp ? "0" + D.shop.whatsapp.replace(/^27/, "") : "", "Save", "tel"); if (n === null) return; const d = intl(n); if (!/^\d{9,15}$/.test(d)) { beep("no"); return toast(OOPS.bad_number); } try { await saveSet({ whatsapp: d }); } catch (e) { if (e.code !== "password_again") return; if (await again()) await saveSet({ whatsapp: d }); } soft(); },
   async golive() { if (!D.shop.whatsapp) { beep("no"); toast("Add the shop's WhatsApp number first"); return; } const p = D.shop.pay && yoco?.mode !== "live"; if (await ask("Open for real orders?", `New orders count as real from now on.${p ? " Yoco is still on the practice key, so people can't pay by card yet. You'll have to message them about paying." : ""}`, "Open it")) { await saveSet({ testing: false }, "Open for real orders"); beep("done"); bits(innerWidth / 2, innerHeight * 0.4, 60); soft(); } },
   async goback() { if (await ask("Go back to test mode?", "New orders get a Test tag again and don't count as money. Orders you already have stay as they are.", "Test mode on")) { await saveSet({ testing: true }, "Test mode is on"); soft(true); } },
   async invite() { const n = await askText("Add someone", "They'll see everything you see. They pick their own password.", "A username for them", "", "Make their link"); if (!n) return; const s = await run("make_invite", { p_name: n.slice(0, 40) }); linkSheet(n, s, false); load(true); },
