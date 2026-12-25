@@ -1,0 +1,11 @@
+-- Gooner Prints: make your first panel login.
+-- Run this AFTER supabase-1-database and AFTER the join function is in.
+--
+-- 1. On the last line, change CHANGE-ME to your GitHub name, so it's your panel's link.
+-- 2. Supabase > SQL Editor > New query > paste all of this > Run.
+-- 3. It gives you one link. Open it, pick a username and a password. That's your login, on any device.
+-- The link only works once, and only for 7 days. 'Boss' is what the panel calls you. Change it if you like.
+
+with k as (select replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '') as secret),
+i as (insert into public.invites (hash, name) select encode(sha256(convert_to(secret, 'UTF8')), 'hex'), 'Boss' from k returning 1)
+select 'https://CHANGE-ME.github.io/gooner-admin/#join-' || secret as open_this_link from k, i;

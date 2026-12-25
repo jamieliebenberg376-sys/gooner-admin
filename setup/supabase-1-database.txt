@@ -1,0 +1,972 @@
+-- Gooner Prints: the whole database in one go.
+--
+-- ONLY for a brand new, empty Supabase project. Never run this on the shop that's already live.
+--
+-- How: Supabase > SQL Editor > New query > paste ALL of this > Run.
+-- Supabase may warn about "destructive" commands. Those are the delete buttons in the panel.
+-- In a brand new project there's nothing to lose, so it's OK to run it.
+--
+-- It makes the tables, the shop's rules, the two picture folders and 8 sample prints.
+-- Next: the join function, then make-my-login.
+
+-- ============================================================
+--  Part 1 of 4: the tables
+-- ============================================================
+
+create table public.staff (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  name text not null check (char_length(name) between 1 and 40),
+  email text not null default '',
+  created_at timestamptz not null default now()
+);
+
+-- one-time links to make a login (or a new password). Only a fingerprint of the link is kept.
+create table public.invites (
+  hash text primary key,
+  name text not null,
+  for_user uuid references auth.users (id) on delete cascade,
+  made_by uuid references auth.users (id) on delete set null,
+  expires_at timestamptz not null default now() + interval '7 days',
+  used_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+-- one row: colours, fees, open or closed, where orders go
+create table public.shop (
+  id int primary key default 1 check (id = 1),
+  data jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
+create table public.prints (
+  id text primary key check (id ~ '^[a-z0-9-]{1,48}$'),
+  data jsonb not null,
+  spot int not null default 0,
+  hidden boolean not null default false,
+  sold_out boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- private discount links
+create table public.discounts (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique check (code ~ '^[A-Za-z0-9]{10,40}$'),
+  note text not null default '',
+  kind text not null check (kind in ('percent', 'rand')),
+  amount int not null check (amount > 0 and (kind = 'rand' or amount <= 100)),
+  max_uses int check (max_uses > 0),                 -- empty = no limit
+  uses int not null default 0,
+  ends_on date,                                      -- last day it works. Empty = no end
+  live boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create table public.orders (
+  id bigint generated always as identity primary key,
+  ref text not null unique,
+  key uuid not null unique default gen_random_uuid(),   -- lets the customer watch their own order
+  kind text not null check (kind in ('cart', 'build')),
+  status text not null default 'new' check (status in ('new', 'paid', 'printing', 'ready', 'done', 'cancelled')),
+  test boolean not null default false,
+  items jsonb not null default '[]',
+  build jsonb,
+  upload_key uuid,
+  kid text not null default '',                      -- first name only, so the right kid gets the right toy
+  name text not null default '',                     -- the adult on the order
+  phone text not null default '',                    -- the adult's number. The shop never asks for a child's.
+  address jsonb,
+  deliver boolean not null default false,
+  subtotal int not null default 0,
+  discount int not null default 0,
+  discount_id uuid references public.discounts (id) on delete set null,
+  delivery int not null default 0,
+  total int not null default 0,
+  quoted boolean not null default false,             -- a build whose final price has been set
+  note text not null default '',
+  paid_at timestamptz,
+  closed_at timestamptz,
+  wiped boolean not null default false,              -- customer's details removed
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index orders_newest on public.orders (created_at desc);
+create index orders_discount on public.orders (discount_id);
+
+-- every time someone opens Yoco's pay page for an order
+create table public.payments (
+  id text primary key,                               -- Yoco's own id for it
+  order_id bigint not null references public.orders (id) on delete cascade,
+  cents int not null,
+  mode text not null check (mode in ('test', 'live')),
+  status text not null default 'open' check (status in ('open', 'paid', 'dead')),
+  created_at timestamptz not null default now()
+);
+create index payments_order on public.payments (order_id);
+
+-- counts tries, so nobody can flood the shop with orders
+create table public.knocks (who text not null, at timestamptz not null default now());
+create index knocks_who on public.knocks (who, at);
+
+alter table public.staff enable row level security;
+alter table public.invites enable row level security;
+alter table public.shop enable row level security;
+alter table public.prints enable row level security;
+alter table public.discounts enable row level security;
+alter table public.orders enable row level security;
+alter table public.payments enable row level security;
+alter table public.knocks enable row level security;
+revoke all on public.staff, public.invites, public.shop, public.prints, public.discounts, public.orders, public.payments, public.knocks from anon, authenticated;
+
+-- ---------- helpers ----------
+create function public.is_staff() returns boolean
+language sql stable security definer set search_path = '' as
+$$ select exists (select 1 from public.staff where user_id = auth.uid()) $$;
+
+create function public.must_be_staff() returns void
+language plpgsql stable security definer set search_path = '' as
+$$ begin if not public.is_staff() then raise exception 'not_staff' using errcode = '42501'; end if; end $$;
+
+create function public.touch_shop() returns void
+language sql volatile security definer set search_path = '' as
+$$ update public.shop set updated_at = clock_timestamp() where id = 1 $$;
+
+create function public.today() returns date
+language sql stable set search_path = '' as
+$$ select (now() at time zone 'Africa/Johannesburg')::date $$;
+
+-- ============================================================
+--  Part 2 of 4: what the shop and the panel can do, the picture folders and the sample prints
+-- ============================================================
+
+begin;
+
+-- ---------- what customers can do ----------
+-- the prints and settings the shop shows
+create function public.get_shop() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object(
+    'v', (extract(epoch from s.updated_at) * 1000)::bigint,
+    'shop', s.data,
+    'prints', coalesce((select jsonb_agg(p.data || jsonb_build_object('id', p.id, 'soldOut', p.sold_out) order by p.spot, p.created_at) from public.prints p where not p.hidden), '[]'::jsonb))
+  from public.shop s where s.id = 1
+$$;
+
+-- is this discount link still good? Only answers to the exact code.
+create function public.check_discount(p_code text) returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select coalesce((
+    select case
+      when not d.live then jsonb_build_object('gone', 'off')
+      when d.ends_on < public.today() then jsonb_build_object('gone', 'ended')
+      when d.uses >= d.max_uses then jsonb_build_object('gone', 'used')
+      else jsonb_build_object('kind', d.kind, 'amount', d.amount, 'ends', d.ends_on, 'left', d.max_uses - d.uses) end
+    from public.discounts d where d.code = p_code), jsonb_build_object('gone', 'unknown'))
+$$;
+
+-- can this order be paid online right now?
+create function public.can_pay(o public.orders) returns boolean
+language sql stable security definer set search_path = '' as
+$$ select o.paid_at is null and o.status not in ('done', 'cancelled') and o.total >= 2 and (o.kind = 'cart' or o.quoted) and coalesce((select (data ->> 'pay')::boolean from public.shop where id = 1), false) $$;
+
+-- a customer watching their own order. No names, numbers or addresses in here.
+create function public.track(p_key uuid) returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object('ref', o.ref, 'kind', o.kind, 'status', o.status, 'paid', o.paid_at is not null, 'total', o.total, 'quoted', o.quoted,
+    'deliver', o.deliver, 'test', o.test, 'at', o.created_at, 'canPay', public.can_pay(o), 'subtotal', o.subtotal, 'discount', o.discount, 'delivery', o.delivery, 'items', o.items, 'build', o.build)
+  from public.orders o where o.key = p_key
+$$;
+
+-- takes an order or a build request. Prices always come from the database, never from the customer's phone.
+create function public.place_order(o jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare
+  s jsonb; head jsonb; knocker text; who jsonb := o -> 'who'; v_kid text; v_name text; v_phone text; v_deliver boolean := false; v_address jsonb;
+  it jsonb; p public.prints%rowtype; sz jsonb; n int; q int; price int; colour jsonb; texts jsonb; v_items jsonb := '[]'; b jsonb := o -> 'build'; v_build jsonb;
+  sub int := 0; off_ int := 0; del int := 0; d public.discounts%rowtype; v_ref text; v_upload uuid; cm numeric; top numeric; fee int; huge boolean := false; done public.orders%rowtype; tries int := 0;
+begin
+  select data into s from public.shop where id = 1;
+  if s is null then raise exception 'no_shop'; end if;
+  if not coalesce((s ->> 'open')::boolean, true) then raise exception 'closed'; end if;
+
+  -- not too many from one place
+  head := coalesce(nullif(current_setting('request.headers', true), ''), '{}')::jsonb;
+  knocker := encode(sha256(convert_to(coalesce(head ->> 'cf-connecting-ip', split_part(head ->> 'x-forwarded-for', ',', 1), 'local') || public.today()::text, 'UTF8')), 'hex');
+  delete from public.knocks where at < now() - interval '1 day';
+  if (select count(*) from public.knocks k where k.who = knocker and k.at > now() - interval '1 hour') >= 20 or (select count(*) from public.knocks) >= 500 then raise exception 'slow_down'; end if;
+  insert into public.knocks (who) values (knocker);
+
+  -- the kid's first name, and the adult who's with them
+  v_kid := left(btrim(split_part(btrim(coalesce(who ->> 'kid', '')), ' ', 1)), 30);
+  v_name := left(btrim(coalesce(who ->> 'name', '')), 60);
+  v_phone := left(btrim(coalesce(who ->> 'phone', '')), 24);
+  if char_length(v_kid) < 1 or not coalesce((who ->> 'ok')::boolean, false) then raise exception 'bad_details'; end if;   -- ok = the adult says we may keep these details
+  if char_length(v_name) < 2 or regexp_replace(v_phone, '[^0-9+]', '', 'g') !~ '^(0\d{9}|\+?27\d{9}|\+\d{9,15})$' then raise exception 'bad_details'; end if;
+
+  if o ->> 'kind' = 'cart' then
+    if jsonb_typeof(o -> 'items') is distinct from 'array' or jsonb_array_length(o -> 'items') not between 1 and 30 then raise exception 'bad_order'; end if;
+    for it in select * from jsonb_array_elements(o -> 'items') loop
+      select * into p from public.prints x where x.id = it ->> 'id' and not x.hidden;
+      if not found then raise exception 'gone' using detail = coalesce(left(it ->> 'id', 48), ''); end if;
+      if p.sold_out then raise exception 'sold_out' using detail = p.data ->> 'name', hint = p.id; end if;
+      n := coalesce((it ->> 'size')::int, -1); sz := case when n >= 0 then p.data -> 'sizes' -> n end;
+      if sz is null then raise exception 'gone' using detail = p.data ->> 'name', hint = p.id; end if;
+      q := least(20, greatest(1, coalesce((it ->> 'qty')::int, 1))); price := (sz ->> 'price')::int;
+      select f into colour from jsonb_array_elements(s -> 'filament') f where f ->> 'id' = it ->> 'fil' limit 1;
+      select coalesce(jsonb_agg(left(t.x, 40) order by t.i), '[]') into texts from jsonb_array_elements_text(coalesce(it -> 'text', '[]')) with ordinality t (x, i) where t.i <= 4;
+      v_items := v_items || jsonb_build_object('id', p.id, 'name', p.data ->> 'name', 'fil', left(coalesce(it ->> 'fil', ''), 40), 'colour', coalesce(colour ->> 'name', ''), 'hex', coalesce(colour ->> 'hex', ''),
+        'size', sz ->> 'name', 'cm', (sz ->> 'cm')::numeric, 'qty', q, 'text', texts, 'price', price, 'total', price * q);
+      sub := sub + price * q;
+    end loop;
+    if who ->> 'how' = 'deliver' then
+      v_deliver := true; del := coalesce((s ->> 'delivery')::int, 0);
+      v_address := jsonb_build_object('street', left(btrim(coalesce(who ->> 'street', '')), 120), 'suburb', left(btrim(coalesce(who ->> 'suburb', '')), 60), 'town', left(btrim(coalesce(who ->> 'town', '')), 60), 'code', left(btrim(coalesce(who ->> 'code', '')), 10));
+      if char_length(v_address ->> 'street') < 4 or char_length(v_address ->> 'town') < 2 then raise exception 'bad_details'; end if;
+    end if;
+
+  elsif o ->> 'kind' = 'build' then
+    if coalesce(b ->> 'how', '') not in ('draw', 'words', 'file', 'link') then raise exception 'bad_order'; end if;
+    if b ->> 'how' = 'words' and char_length(btrim(coalesce(b ->> 'idea', ''))) < 8 then raise exception 'bad_order'; end if;
+    if b ->> 'how' = 'draw' and coalesce(b ->> 'doodle', '') !~ '^[A-Za-z0-9_-]{8,}$' then raise exception 'bad_order'; end if;
+    -- links only from known 3D design sites: a kid opens these
+    if b ->> 'how' = 'link' and (char_length(coalesce(b ->> 'link', '')) > 300 or coalesce(b ->> 'link', '') !~* '^https://([a-z0-9-]+\.)*(tinkercad\.com|printables\.com|makerworld\.com|thingiverse\.com|thangs\.com|cults3d\.com|myminifactory\.com|crealitycloud\.com|sketchfab\.com)/[^[:space:]<>"]*$') then raise exception 'bad_link'; end if;
+    if octet_length(coalesce(b ->> 'doodle', '')) > 90000 then raise exception 'bad_order'; end if;
+    q := least(20, greatest(1, coalesce((b ->> 'qty')::int, 1))); n := coalesce((b ->> 'size')::int, -1);
+    top := (s -> 'sizes' -> -1 ->> 'cm')::numeric;
+    if n >= 0 then sz := s -> 'sizes' -> n; cm := (sz ->> 'cm')::numeric;
+    else  -- the size the customer's own file already is
+      cm := round(least(200, greatest(0.1, coalesce((b ->> 'cm')::numeric, 1))), 1); huge := cm > top + 0.05;
+      select z into sz from jsonb_array_elements(s -> 'sizes') with ordinality t (z, i) where cm <= (z ->> 'cm')::numeric + 0.05 order by t.i limit 1; sz := coalesce(sz, s -> 'sizes' -> -1);
+    end if;
+    if sz is null then raise exception 'bad_order'; end if;
+    fee := coalesce((s -> 'fees' ->> case when b ->> 'how' = 'words' then 'idea' else 'design' end)::int, 0);
+    price := (sz ->> 'price')::int; sub := price * q + fee; v_upload := gen_random_uuid();
+    v_build := jsonb_strip_nulls(jsonb_build_object('how', b ->> 'how', 'idea', nullif(left(btrim(coalesce(b ->> 'idea', '')), 600), ''), 'doodle', case when b ->> 'how' = 'draw' then b ->> 'doodle' end,
+      'file', case when b ->> 'how' = 'file' then left(b ->> 'file', 120) end, 'dims', case when b ->> 'how' = 'file' then left(b ->> 'dims', 60) end, 'link', case when b ->> 'how' = 'link' then b ->> 'link' end, 'picture', case when b ->> 'how' = 'words' then left(b ->> 'picture', 120) end,
+      'size', case when n >= 0 then sz ->> 'name' else 'Same as the file' end, 'cm', cm, 'huge', case when huge then true end, 'qty', q, 'colour', left(coalesce(b ->> 'colour', ''), 80), 'hex', case when b ->> 'hex' ~ '^#[0-9A-Fa-f]{6}$' then b ->> 'hex' end, 'print', price * q, 'fee', fee));
+  else raise exception 'bad_order'; end if;
+
+  -- a private discount link
+  if coalesce(o ->> 'code', '') <> '' then
+    select * into d from public.discounts x where x.code = o ->> 'code' for update;
+    if not found or not d.live then raise exception 'code_off'; end if;
+    if d.ends_on < public.today() then raise exception 'code_ended'; end if;
+    if d.uses >= d.max_uses then raise exception 'code_used'; end if;
+    off_ := case d.kind when 'percent' then round(sub * d.amount / 100.0)::int else least(d.amount, sub) end;
+    update public.discounts x set uses = x.uses + 1 where x.id = d.id;
+  end if;
+
+  loop
+    tries := tries + 1; v_ref := 'GP-' || (case when tries < 12 then 1000 + floor(random() * 9000) else 10000 + floor(random() * 990000) end)::int;
+    exit when not exists (select 1 from public.orders x where x.ref = v_ref);
+  end loop;
+  insert into public.orders (ref, kind, test, items, build, upload_key, kid, name, phone, address, deliver, subtotal, discount, discount_id, delivery, total)
+    values (v_ref, o ->> 'kind', coalesce((s ->> 'testing')::boolean, true), v_items, v_build, v_upload, v_kid, v_name, v_phone, v_address, v_deliver, sub, off_, d.id, del, sub - off_ + del) returning * into done;
+  return jsonb_build_object('ref', done.ref, 'key', done.key, 'test', done.test, 'subtotal', done.subtotal, 'discount', done.discount, 'delivery', done.delivery, 'total', done.total, 'upload', done.upload_key);
+end $$;
+
+-- a customer may add up to two files to the request they just sent, and nothing else
+create function public.can_upload(p_path text) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select p_path ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[^/]{1,140}$'
+    and exists (select 1 from public.orders o where o.upload_key::text = split_part(p_path, '/', 1) and o.created_at > now() - interval '1 hour')
+    and (select count(*) from storage.objects x where x.bucket_id = 'requests' and x.name like split_part(p_path, '/', 1) || '/%') < 2
+    and (select coalesce(sum((x.metadata ->> 'size')::bigint), 0) from storage.objects x where x.bucket_id = 'requests') < 600000000
+$$;
+
+-- ---------- what the console can do ----------
+create function public.order_json(o public.orders, p_full boolean) returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select (to_jsonb(o) - 'upload_key' - 'discount_id') || jsonb_build_object(
+    'build', case when p_full or o.status not in ('done', 'cancelled') then o.build else o.build - 'doodle' end,
+    'pay', (select jsonb_build_object('mode', x.mode, 'cents', x.cents, 'id', x.id) from public.payments x where x.order_id = o.id and x.status = 'paid' order by x.created_at desc limit 1),
+    'waiting', exists (select 1 from public.payments x where x.order_id = o.id and x.status = 'open' and x.created_at > now() - interval '3 days') and o.paid_at is null,
+    'deal', (select jsonb_build_object('note', d.note, 'kind', d.kind, 'amount', d.amount) from public.discounts d where d.id = o.discount_id),
+    'files', case when o.upload_key is null then '[]'::jsonb else coalesce((select jsonb_agg(jsonb_build_object('path', x.name, 'size', (x.metadata ->> 'size')::bigint) order by x.created_at) from storage.objects x where x.bucket_id = 'requests' and x.name like o.upload_key::text || '/%'), '[]'::jsonb) end)
+$$;
+
+create function public.console() returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare days int;
+begin
+  perform public.must_be_staff();
+  -- customers' details don't stay around forever
+  select coalesce((data ->> 'wipeDays')::int, 60) into days from public.shop where id = 1;
+  if days > 0 then
+    update public.orders set kid = '', name = '', phone = '', address = null, note = '', wiped = true, updated_at = now() where not wiped and status in ('done', 'cancelled') and closed_at < now() - make_interval(days => days);
+  end if;
+  return jsonb_build_object(
+    'now', now(),
+    'me', (select jsonb_build_object('id', user_id, 'name', name, 'email', email) from public.staff where user_id = auth.uid()),
+    'v', (select (extract(epoch from updated_at) * 1000)::bigint from public.shop where id = 1),
+    'shop', (select data from public.shop where id = 1),
+    'prints', coalesce((select jsonb_agg(p.data || jsonb_build_object('id', p.id, 'soldOut', p.sold_out, 'hidden', p.hidden) order by p.spot, p.created_at) from public.prints p), '[]'::jsonb),
+    'discounts', coalesce((select jsonb_agg(to_jsonb(d) order by d.created_at desc) from public.discounts d), '[]'::jsonb),
+    'orders', coalesce((select jsonb_agg(public.order_json(o, false) order by o.created_at desc) from (select * from public.orders order by created_at desc limit 1500) o), '[]'::jsonb),
+    'staff', coalesce((select jsonb_agg(jsonb_build_object('id', user_id, 'name', name, 'email', email) order by created_at) from public.staff), '[]'::jsonb),
+    'invites', coalesce((select jsonb_agg(jsonb_build_object('name', name, 'expires', expires_at, 'reset', for_user is not null) order by created_at desc) from public.invites where used_at is null and expires_at > now()), '[]'::jsonb));
+end $$;
+
+create function public.get_order(p_id bigint) returns jsonb
+language plpgsql stable security definer set search_path = '' as $$
+begin perform public.must_be_staff(); return (select public.order_json(o, true) from public.orders o where o.id = p_id); end $$;
+
+-- move an order along, stamp it paid, set the final price, write a note
+create function public.set_order(p_id bigint, p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare r public.orders%rowtype;
+begin
+  perform public.must_be_staff();
+  update public.orders o set
+    status = coalesce(p ->> 'status', o.status),
+    paid_at = case when p ? 'paid' then case when (p ->> 'paid')::boolean then coalesce(o.paid_at, now()) end when p ->> 'status' = 'paid' then coalesce(o.paid_at, now()) when p ->> 'status' = 'new' then null else o.paid_at end,
+    total = coalesce((p ->> 'total')::int, o.total), quoted = o.quoted or p ? 'total',
+    note = left(coalesce(p ->> 'note', o.note), 1000),
+    closed_at = case when p ->> 'status' in ('done', 'cancelled') then coalesce(o.closed_at, now()) when p ? 'status' then null else o.closed_at end,
+    updated_at = now()
+  where o.id = p_id returning * into r;
+  if not found then raise exception 'gone'; end if;
+  return public.order_json(r, true);
+end $$;
+
+create function public.delete_order(p_id bigint) returns void
+language plpgsql volatile security definer set search_path = '' as $$
+begin perform public.must_be_staff(); delete from public.orders where id = p_id; end $$;
+
+create function public.save_print(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare v_id text := p ->> 'id'; d jsonb; r public.prints%rowtype; base text;
+begin
+  perform public.must_be_staff();
+  if char_length(btrim(coalesce(p ->> 'name', ''))) not between 1 and 40 then raise exception 'needs_name'; end if;
+  if jsonb_typeof(p -> 'sizes') is distinct from 'array' or jsonb_array_length(p -> 'sizes') not between 1 and 8 then raise exception 'needs_size'; end if;
+  if exists (select 1 from jsonb_array_elements(p -> 'sizes') z where coalesce((z ->> 'price')::numeric, -1) not between 0 and 100000 or coalesce((z ->> 'cm')::numeric, 0) not between 0.1 and 300) then raise exception 'bad_size'; end if;
+  d := p - 'id' - 'hidden' - 'soldOut'; if octet_length(d::text) > 20000 then raise exception 'too_big'; end if;
+  if v_id is null then
+    base := left(btrim(regexp_replace(lower(p ->> 'name'), '[^a-z0-9]+', '-', 'g'), '-'), 36); if base = '' then base := 'print'; end if; v_id := base;
+    while exists (select 1 from public.prints where id = v_id) loop v_id := base || '-' || substr(md5(random()::text), 1, 5); end loop;
+    insert into public.prints (id, data, spot, hidden, sold_out) values (v_id, d, coalesce((select max(spot) + 1 from public.prints), 0), coalesce((p ->> 'hidden')::boolean, false), coalesce((p ->> 'soldOut')::boolean, false)) returning * into r;
+  else
+    update public.prints set data = d, hidden = coalesce((p ->> 'hidden')::boolean, hidden), sold_out = coalesce((p ->> 'soldOut')::boolean, sold_out), updated_at = now() where id = v_id returning * into r;
+    if not found then raise exception 'gone'; end if;
+  end if;
+  perform public.touch_shop();
+  return r.data || jsonb_build_object('id', r.id, 'soldOut', r.sold_out, 'hidden', r.hidden);
+end $$;
+
+create function public.delete_print(p_id text) returns void
+language plpgsql volatile security definer set search_path = '' as $$
+begin perform public.must_be_staff(); delete from public.prints where id = p_id; perform public.touch_shop(); end $$;
+
+create function public.sort_prints(p_ids text[]) returns void
+language plpgsql volatile security definer set search_path = '' as $$
+begin perform public.must_be_staff(); update public.prints x set spot = t.i from unnest(p_ids) with ordinality t (id, i) where x.id = t.id; perform public.touch_shop(); end $$;
+
+-- settings. Changing the number that orders go to needs a password typed in the last 10 minutes.
+create function public.save_shop(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare old jsonb; fresh boolean; keep jsonb;
+begin
+  perform public.must_be_staff();
+  select data into old from public.shop where id = 1 for update;
+  select jsonb_object_agg(k, v) into keep from jsonb_each(p) e (k, v) where k in ('whatsapp', 'pay', 'testing', 'delivery', 'material', 'fees', 'sizes', 'filament', 'open', 'closedNote', 'sampleNote', 'wipeDays');
+  if keep is null then return old; end if;
+  if keep ? 'whatsapp' and keep ->> 'whatsapp' is distinct from old ->> 'whatsapp' then
+    select coalesce(max((a ->> 'timestamp')::bigint), 0) > extract(epoch from now()) - 600 into fresh from jsonb_array_elements(coalesce(auth.jwt() -> 'amr', '[]')) a where a ->> 'method' = 'password';
+    if not coalesce(fresh, false) then raise exception 'password_again'; end if;
+    if keep ->> 'whatsapp' !~ '^(\d{9,15})?$' then raise exception 'bad_number'; end if;
+  end if;
+  update public.shop set data = old || keep, updated_at = clock_timestamp() where id = 1 returning data into old;
+  return old;
+end $$;
+
+create function public.save_discount(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare r public.discounts%rowtype; abc text := 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789'; c text := ''; raw bytea;
+begin
+  perform public.must_be_staff();
+  if p ? 'id' then
+    update public.discounts d set note = left(coalesce(p ->> 'note', d.note), 80), live = coalesce((p ->> 'live')::boolean, d.live) where d.id = (p ->> 'id')::uuid returning * into r;
+    if not found then raise exception 'gone'; end if;
+  else
+    -- a code nobody can guess: 14 letters and numbers from the server's own random source
+    raw := decode(replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''), 'hex');
+    for i in 0..13 loop c := c || substr(abc, 1 + (get_byte(raw, i * 2) * 256 + get_byte(raw, i * 2 + 1)) % char_length(abc), 1); end loop;
+    insert into public.discounts (code, note, kind, amount, max_uses, ends_on) values (c, left(btrim(coalesce(p ->> 'note', '')), 80), p ->> 'kind', (p ->> 'amount')::int, (p ->> 'max_uses')::int, (p ->> 'ends_on')::date) returning * into r;
+  end if;
+  return to_jsonb(r);
+end $$;
+
+create function public.delete_discount(p_id uuid) returns void
+language plpgsql volatile security definer set search_path = '' as $$
+begin perform public.must_be_staff(); delete from public.discounts where id = p_id; end $$;
+
+-- a one-time link for someone to make their login, or for someone on the list to pick a new password
+create function public.make_invite(p_name text, p_for uuid default null) returns text
+language plpgsql volatile security definer set search_path = '' as $$
+declare secret text := replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
+begin
+  perform public.must_be_staff();
+  if p_for is not null and not exists (select 1 from public.staff where user_id = p_for) then raise exception 'gone'; end if;
+  if char_length(btrim(coalesce(p_name, ''))) not between 1 and 40 then raise exception 'needs_name'; end if;
+  insert into public.invites (hash, name, for_user, made_by) values (encode(sha256(convert_to(secret, 'UTF8')), 'hex'), btrim(p_name), p_for, auth.uid());
+  return secret;
+end $$;
+
+create function public.cancel_invites() returns void
+language plpgsql volatile security definer set search_path = '' as $$
+begin perform public.must_be_staff(); delete from public.invites where used_at is null; end $$;
+
+create function public.remove_staff(p_user uuid) returns void
+language plpgsql volatile security definer set search_path = '' as $$
+begin
+  perform public.must_be_staff();
+  if p_user = auth.uid() then raise exception 'thats_you'; end if;
+  delete from public.staff where user_id = p_user;
+end $$;
+
+-- ---------- only for the "make a login" function on the server ----------
+create function public.look_invite(p_hash text) returns jsonb
+language sql stable security definer set search_path = '' as
+$$ select jsonb_build_object('name', name, 'for_user', for_user) from public.invites where hash = p_hash and used_at is null and expires_at > now() $$;
+
+create function public.claim_invite(p_hash text) returns jsonb
+language sql volatile security definer set search_path = '' as
+$$ update public.invites set used_at = now() where hash = p_hash and used_at is null and expires_at > now() returning jsonb_build_object('name', name, 'for_user', for_user) $$;
+
+create function public.release_invite(p_hash text) returns void
+language sql volatile security definer set search_path = '' as
+$$ update public.invites set used_at = null where hash = p_hash $$;
+
+create function public.add_staff(p_user uuid, p_name text, p_email text) returns void
+language sql volatile security definer set search_path = '' as
+$$ insert into public.staff (user_id, name, email) values (p_user, left(p_name, 40), left(p_email, 200)) on conflict (user_id) do nothing $$;
+
+-- ---------- only for the Yoco function on the server ----------
+-- what to charge for an order. The amount comes from here, never from the customer's phone.
+create function public.pay_look(p_key uuid) returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object('id', o.id, 'ref', o.ref, 'cents', o.total * 100, 'paid', o.paid_at is not null, 'can', public.can_pay(o), 'test', o.test,
+    'tries', (select count(*) from public.payments x where x.order_id = o.id),
+    'open', coalesce((select jsonb_agg(x.id order by x.created_at desc) from public.payments x where x.order_id = o.id and x.status = 'open'), '[]'::jsonb))
+  from public.orders o where o.key = p_key
+$$;
+
+create function public.pay_start(p_key uuid, p_id text, p_cents int, p_mode text) returns void
+language sql volatile security definer set search_path = '' as
+$$ insert into public.payments (id, order_id, cents, mode) select p_id, o.id, p_cents, p_mode from public.orders o where o.key = p_key on conflict (id) do nothing $$;
+
+-- which order does this Yoco payment belong to?
+create function public.pay_find(p_id text) returns uuid
+language sql stable security definer set search_path = '' as
+$$ select o.key from public.payments x join public.orders o on o.id = x.order_id where x.id = p_id $$;
+
+-- Yoco says it went through. A test payment can only ever pay for a test order.
+create function public.pay_done(p_id text, p_cents int, p_mode text) returns boolean
+language plpgsql volatile security definer set search_path = '' as $$
+declare x public.payments%rowtype; o public.orders%rowtype;
+begin
+  select * into x from public.payments where id = p_id for update; if not found then return false; end if;
+  select * into o from public.orders where id = x.order_id for update;
+  if p_mode <> 'live' and not o.test then return false; end if;
+  update public.payments set status = 'paid', cents = p_cents, mode = p_mode where id = p_id;
+  update public.orders set paid_at = coalesce(paid_at, now()), status = case when status = 'new' then 'paid' else status end, updated_at = now() where id = o.id;
+  return true;
+end $$;
+
+-- ---------- who may call what ----------
+revoke execute on all functions in schema public from public, anon, authenticated, service_role;
+grant execute on function public.get_shop(), public.check_discount(text), public.track(uuid), public.place_order(jsonb), public.can_upload(text), public.is_staff() to anon, authenticated;
+grant execute on function public.console(), public.get_order(bigint), public.set_order(bigint, jsonb), public.delete_order(bigint), public.save_print(jsonb), public.delete_print(text), public.sort_prints(text[]),
+  public.save_shop(jsonb), public.save_discount(jsonb), public.delete_discount(uuid), public.make_invite(text, uuid), public.cancel_invites(), public.remove_staff(uuid) to authenticated;
+grant execute on function public.look_invite(text), public.claim_invite(text), public.release_invite(text), public.add_staff(uuid, text, text),
+  public.pay_look(uuid), public.pay_start(uuid, text, int, text), public.pay_find(text), public.pay_done(text, int, text) to service_role;
+
+-- ---------- files ----------
+insert into storage.buckets (id, name, public, file_size_limit) values ('prints', 'prints', true, 8388608), ('requests', 'requests', false, 31457280) on conflict (id) do nothing;
+create policy "staff look after the print pictures" on storage.objects for all to authenticated using (bucket_id = 'prints' and (select public.is_staff())) with check (bucket_id = 'prints' and (select public.is_staff()));
+create policy "staff open files sent with requests" on storage.objects for select to authenticated using (bucket_id = 'requests' and (select public.is_staff()));
+create policy "staff delete files sent with requests" on storage.objects for delete to authenticated using (bucket_id = 'requests' and (select public.is_staff()));
+create policy "customers add files to their own request" on storage.objects for insert to anon, authenticated with check (bucket_id = 'requests' and public.can_upload(name));
+
+-- ---------- the prints and settings the shop starts with ----------
+insert into public.shop (id, data) values (1, '{"sampleNote": true, "whatsapp": "", "pay": false, "testing": true, "open": true, "closedNote": "", "delivery": 60, "material": "PLA", "fees": {"idea": 120, "design": 30}, "sizes": [{"name": "Small", "cm": 5, "price": 60}, {"name": "Medium", "cm": 10, "price": 110}, {"name": "Large", "cm": 15, "price": 190}], "filament": [{"id": "lava", "name": "Lava", "hex": "#FF5A1F", "ink": "#0B1145"}, {"id": "slime", "name": "Slime", "hex": "#7BE22D", "ink": "#0B1145"}, {"id": "razz", "name": "Blue razz", "hex": "#19B9FF", "ink": "#0B1145"}, {"id": "gum", "name": "Bubblegum", "hex": "#FF6FB5", "ink": "#0B1145"}, {"id": "banana", "name": "Banana", "hex": "#FFD21C", "ink": "#0B1145"}, {"id": "grape", "name": "Grape", "hex": "#8747FF", "ink": "#FFFFFF"}, {"id": "ghost", "name": "Ghost", "hex": "#F4F6FF", "ink": "#0B1145"}, {"id": "coal", "name": "Coal", "hex": "#262A45", "ink": "#FFFFFF"}], "wipeDays": 60}'::jsonb) on conflict (id) do nothing;
+insert into public.prints (id, spot, data) values ('noodle', 0, '{"name": "Noodle", "type": "Buddies", "model": "dragon", "fil": "slime", "span": 9.5, "blurb": "A flexi dragon. Comes off the printer already wiggling.", "sizes": [{"name": "Baby", "cm": 12, "price": 80}, {"name": "Big", "cm": 20, "price": 130}, {"name": "Beast", "cm": 30, "price": 210}]}'::jsonb) on conflict (id) do nothing;
+insert into public.prints (id, spot, data) values ('goob', 1, '{"name": "Desk Goob", "type": "Buddies", "model": "goob", "fil": "lava", "span": 7, "blurb": "Does nothing. Watches you do your homework.", "sizes": [{"name": "Mini", "cm": 5, "price": 45}, {"name": "Normal", "cm": 8, "price": 70}, {"name": "Chonk", "cm": 14, "price": 140}]}'::jsonb) on conflict (id) do nothing;
+insert into public.prints (id, spot, data) values ('gears', 2, '{"name": "Planet Gears", "type": "Fidgets", "model": "gears", "fil": "razz", "span": 9.6, "blurb": "Spin the middle and everything moves.", "sizes": [{"name": "Pocket", "cm": 5, "price": 50}, {"name": "Giant", "cm": 9, "price": 90}]}'::jsonb) on conflict (id) do nothing;
+insert into public.prints (id, spot, data) values ('tag', 3, '{"name": "Name Tag", "type": "Your words", "model": "tag", "fil": "banana", "span": 8, "blurb": "Your name or your gamer tag, for your bag.", "text": [{"label": "What should it say?", "start": "YOU", "max": 9}], "sizes": [{"name": "Bag size", "cm": 7, "price": 45}, {"name": "Loud", "cm": 12, "price": 75}]}'::jsonb) on conflict (id) do nothing;
+insert into public.prints (id, spot, data) values ('lotl', 4, '{"name": "Lotl", "type": "Buddies", "model": "lotl", "fil": "gum", "span": 7.4, "blurb": "A palm-sized axolotl. No water needed.", "sizes": [{"name": "Tiny", "cm": 5, "price": 50}, {"name": "Palm size", "cm": 9, "price": 85}]}'::jsonb) on conflict (id) do nothing;
+insert into public.prints (id, spot, data) values ('spike', 5, '{"name": "Grumpy Spike", "type": "Fidgets", "model": "spike", "fil": "lava", "span": 6.2, "blurb": "Always angry. Great for rolling in your hands.", "sizes": [{"name": "Small", "cm": 4, "price": 40}, {"name": "Medium", "cm": 6, "price": 60}]}'::jsonb) on conflict (id) do nothing;
+insert into public.prints (id, spot, data) values ('sign', 6, '{"name": "Room Sign", "type": "Your words", "model": "sign", "fil": "lava", "span": 7, "blurb": "Two lines for your door or desk. Make them count.", "text": [{"label": "Top line", "start": "KEEP", "max": 8}, {"label": "Bottom line", "start": "OUT", "max": 8}], "sizes": [{"name": "Desk", "cm": 10, "price": 90}, {"name": "Door", "cm": 16, "price": 150}]}'::jsonb) on conflict (id) do nothing;
+insert into public.prints (id, spot, data) values ('couch', 7, '{"name": "Phone Couch", "type": "Desk stuff", "model": "couch", "fil": "grape", "span": 7.4, "blurb": "Your phone works hard. Let it sit down.", "sizes": [{"name": "One size", "cm": 11, "price": 95}]}'::jsonb) on conflict (id) do nothing;
+
+commit;
+
+select 'Done. ' || count(*) || ' prints are in the shop.' as result from public.prints;
+
+-- ============================================================
+--  Part 3 of 4: paying at school, "can't make it", and the delivery switch
+-- ============================================================
+
+begin;
+
+alter table public.orders
+  add column if not exists cash boolean not null default false,    -- they pay in cash at school, not online
+  add column if not exists cant boolean not null default false,    -- the shop said it can't make this one
+  add column if not exists reply text not null default '';         -- what the shop says to them on their order page
+
+-- delivery stays off until it's switched on in the panel. Cash at school is on.
+update public.shop set data = data || '{"deliver": false, "cash": true}'::jsonb, updated_at = now() where id = 1;
+
+-- can this order be paid online right now? Not if they're paying cash at school.
+create or replace function public.can_pay(o public.orders) returns boolean
+language sql stable security definer set search_path = '' as
+$$ select o.paid_at is null and not o.cash and o.status not in ('done', 'cancelled') and o.total >= 2 and (o.kind = 'cart' or o.quoted) and coalesce((select (data ->> 'pay')::boolean from public.shop where id = 1), false) $$;
+
+-- a customer watching their own order. No names, numbers or addresses in here.
+create or replace function public.track(p_key uuid) returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object('ref', o.ref, 'kind', o.kind, 'status', o.status, 'paid', o.paid_at is not null, 'total', o.total, 'quoted', o.quoted,
+    'deliver', o.deliver, 'test', o.test, 'at', o.created_at, 'canPay', public.can_pay(o), 'subtotal', o.subtotal, 'discount', o.discount, 'delivery', o.delivery, 'items', o.items, 'build', o.build,
+    'cash', o.cash, 'cant', o.cant, 'reply', o.reply)
+  from public.orders o where o.key = p_key
+$$;
+
+-- takes an order or a build request. Prices always come from the database, never from the customer's phone.
+create or replace function public.place_order(o jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare
+  s jsonb; head jsonb; knocker text; who jsonb := o -> 'who'; v_kid text; v_name text; v_phone text; v_deliver boolean := false; v_cash boolean := false; v_address jsonb;
+  it jsonb; p public.prints%rowtype; sz jsonb; n int; q int; price int; colour jsonb; texts jsonb; v_items jsonb := '[]'; b jsonb := o -> 'build'; v_build jsonb;
+  sub int := 0; off_ int := 0; del int := 0; d public.discounts%rowtype; v_ref text; v_upload uuid; cm numeric; top numeric; fee int; huge boolean := false; done public.orders%rowtype; tries int := 0;
+begin
+  select data into s from public.shop where id = 1;
+  if s is null then raise exception 'no_shop'; end if;
+  if not coalesce((s ->> 'open')::boolean, true) then raise exception 'closed'; end if;
+
+  -- not too many from one place
+  head := coalesce(nullif(current_setting('request.headers', true), ''), '{}')::jsonb;
+  knocker := encode(sha256(convert_to(coalesce(head ->> 'cf-connecting-ip', split_part(head ->> 'x-forwarded-for', ',', 1), 'local') || public.today()::text, 'UTF8')), 'hex');
+  delete from public.knocks where at < now() - interval '1 day';
+  if (select count(*) from public.knocks k where k.who = knocker and k.at > now() - interval '1 hour') >= 20 or (select count(*) from public.knocks) >= 500 then raise exception 'slow_down'; end if;
+  insert into public.knocks (who) values (knocker);
+
+  -- the kid's first name, and the adult who's with them
+  v_kid := left(btrim(split_part(btrim(coalesce(who ->> 'kid', '')), ' ', 1)), 30);
+  v_name := left(btrim(coalesce(who ->> 'name', '')), 60);
+  v_phone := left(btrim(coalesce(who ->> 'phone', '')), 24);
+  if char_length(v_kid) < 1 or not coalesce((who ->> 'ok')::boolean, false) then raise exception 'bad_details'; end if;   -- ok = the adult says we may keep these details
+  if char_length(v_name) < 2 or regexp_replace(v_phone, '[^0-9+]', '', 'g') !~ '^(0\d{9}|\+?27\d{9}|\+\d{9,15})$' then raise exception 'bad_details'; end if;
+
+  -- paying in cash at school, if the shop takes cash
+  if o -> 'cash' = 'true'::jsonb then
+    if not coalesce((s ->> 'cash')::boolean, false) then raise exception 'no_cash'; end if;
+    v_cash := true;
+  end if;
+
+  if o ->> 'kind' = 'cart' then
+    if jsonb_typeof(o -> 'items') is distinct from 'array' or jsonb_array_length(o -> 'items') not between 1 and 30 then raise exception 'bad_order'; end if;
+    for it in select * from jsonb_array_elements(o -> 'items') loop
+      select * into p from public.prints x where x.id = it ->> 'id' and not x.hidden;
+      if not found then raise exception 'gone' using detail = coalesce(left(it ->> 'id', 48), ''); end if;
+      if p.sold_out then raise exception 'sold_out' using detail = p.data ->> 'name', hint = p.id; end if;
+      n := coalesce((it ->> 'size')::int, -1); sz := case when n >= 0 then p.data -> 'sizes' -> n end;
+      if sz is null then raise exception 'gone' using detail = p.data ->> 'name', hint = p.id; end if;
+      q := least(20, greatest(1, coalesce((it ->> 'qty')::int, 1))); price := (sz ->> 'price')::int;
+      select f into colour from jsonb_array_elements(s -> 'filament') f where f ->> 'id' = it ->> 'fil' limit 1;
+      select coalesce(jsonb_agg(left(t.x, 40) order by t.i), '[]') into texts from jsonb_array_elements_text(coalesce(it -> 'text', '[]')) with ordinality t (x, i) where t.i <= 4;
+      v_items := v_items || jsonb_build_object('id', p.id, 'name', p.data ->> 'name', 'fil', left(coalesce(it ->> 'fil', ''), 40), 'colour', coalesce(colour ->> 'name', ''), 'hex', coalesce(colour ->> 'hex', ''),
+        'size', sz ->> 'name', 'cm', (sz ->> 'cm')::numeric, 'qty', q, 'text', texts, 'price', price, 'total', price * q);
+      sub := sub + price * q;
+    end loop;
+    if who ->> 'how' = 'deliver' then
+      if not coalesce((s ->> 'deliver')::boolean, false) then raise exception 'no_delivery'; end if;
+      v_deliver := true; del := coalesce((s ->> 'delivery')::int, 0);
+      v_address := jsonb_build_object('street', left(btrim(coalesce(who ->> 'street', '')), 120), 'suburb', left(btrim(coalesce(who ->> 'suburb', '')), 60), 'town', left(btrim(coalesce(who ->> 'town', '')), 60), 'code', left(btrim(coalesce(who ->> 'code', '')), 10));
+      if char_length(v_address ->> 'street') < 4 or char_length(v_address ->> 'town') < 2 then raise exception 'bad_details'; end if;
+    end if;
+
+  elsif o ->> 'kind' = 'build' then
+    if coalesce(b ->> 'how', '') not in ('draw', 'words', 'file', 'link') then raise exception 'bad_order'; end if;
+    if b ->> 'how' = 'words' and char_length(btrim(coalesce(b ->> 'idea', ''))) < 8 then raise exception 'bad_order'; end if;
+    if b ->> 'how' = 'draw' and coalesce(b ->> 'doodle', '') !~ '^[A-Za-z0-9_-]{8,}$' then raise exception 'bad_order'; end if;
+    -- links only from known 3D design sites: a kid opens these
+    if b ->> 'how' = 'link' and (char_length(coalesce(b ->> 'link', '')) > 300 or coalesce(b ->> 'link', '') !~* '^https://([a-z0-9-]+\.)*(tinkercad\.com|printables\.com|makerworld\.com|thingiverse\.com|thangs\.com|cults3d\.com|myminifactory\.com|crealitycloud\.com|sketchfab\.com)/[^[:space:]<>"]*$') then raise exception 'bad_link'; end if;
+    if octet_length(coalesce(b ->> 'doodle', '')) > 90000 then raise exception 'bad_order'; end if;
+    q := least(20, greatest(1, coalesce((b ->> 'qty')::int, 1))); n := coalesce((b ->> 'size')::int, -1);
+    top := (s -> 'sizes' -> -1 ->> 'cm')::numeric;
+    if n >= 0 then sz := s -> 'sizes' -> n; cm := (sz ->> 'cm')::numeric;
+    else  -- the size the customer's own file already is
+      cm := round(least(200, greatest(0.1, coalesce((b ->> 'cm')::numeric, 1))), 1); huge := cm > top + 0.05;
+      select z into sz from jsonb_array_elements(s -> 'sizes') with ordinality t (z, i) where cm <= (z ->> 'cm')::numeric + 0.05 order by t.i limit 1; sz := coalesce(sz, s -> 'sizes' -> -1);
+    end if;
+    if sz is null then raise exception 'bad_order'; end if;
+    fee := coalesce((s -> 'fees' ->> case when b ->> 'how' = 'words' then 'idea' else 'design' end)::int, 0);
+    price := (sz ->> 'price')::int; sub := price * q + fee; v_upload := gen_random_uuid();
+    v_build := jsonb_strip_nulls(jsonb_build_object('how', b ->> 'how', 'idea', nullif(left(btrim(coalesce(b ->> 'idea', '')), 600), ''), 'doodle', case when b ->> 'how' = 'draw' then b ->> 'doodle' end,
+      'file', case when b ->> 'how' = 'file' then left(b ->> 'file', 120) end, 'dims', case when b ->> 'how' = 'file' then left(b ->> 'dims', 60) end, 'link', case when b ->> 'how' = 'link' then b ->> 'link' end, 'picture', case when b ->> 'how' = 'words' then left(b ->> 'picture', 120) end,
+      'size', case when n >= 0 then sz ->> 'name' else 'Same as the file' end, 'cm', cm, 'huge', case when huge then true end, 'qty', q, 'colour', left(coalesce(b ->> 'colour', ''), 80), 'hex', case when b ->> 'hex' ~ '^#[0-9A-Fa-f]{6}$' then b ->> 'hex' end, 'print', price * q, 'fee', fee));
+  else raise exception 'bad_order'; end if;
+
+  -- a private discount link
+  if coalesce(o ->> 'code', '') <> '' then
+    select * into d from public.discounts x where x.code = o ->> 'code' for update;
+    if not found or not d.live then raise exception 'code_off'; end if;
+    if d.ends_on < public.today() then raise exception 'code_ended'; end if;
+    if d.uses >= d.max_uses then raise exception 'code_used'; end if;
+    off_ := case d.kind when 'percent' then round(sub * d.amount / 100.0)::int else least(d.amount, sub) end;
+    update public.discounts x set uses = x.uses + 1 where x.id = d.id;
+  end if;
+
+  loop
+    tries := tries + 1; v_ref := 'GP-' || (case when tries < 12 then 1000 + floor(random() * 9000) else 10000 + floor(random() * 990000) end)::int;
+    exit when not exists (select 1 from public.orders x where x.ref = v_ref);
+  end loop;
+  insert into public.orders (ref, kind, test, items, build, upload_key, kid, name, phone, address, deliver, subtotal, discount, discount_id, delivery, total, cash)
+    values (v_ref, o ->> 'kind', coalesce((s ->> 'testing')::boolean, true), v_items, v_build, v_upload, v_kid, v_name, v_phone, v_address, v_deliver, sub, off_, d.id, del, sub - off_ + del, v_cash) returning * into done;
+  return jsonb_build_object('ref', done.ref, 'key', done.key, 'test', done.test, 'subtotal', done.subtotal, 'discount', done.discount, 'delivery', done.delivery, 'total', done.total, 'upload', done.upload_key, 'cash', done.cash);
+end $$;
+
+create or replace function public.console() returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare days int;
+begin
+  perform public.must_be_staff();
+  -- customers' details don't stay around forever
+  select coalesce((data ->> 'wipeDays')::int, 60) into days from public.shop where id = 1;
+  if days > 0 then
+    update public.orders set kid = '', name = '', phone = '', address = null, note = '', reply = '', wiped = true, updated_at = now() where not wiped and status in ('done', 'cancelled') and closed_at < now() - make_interval(days => days);
+  end if;
+  return jsonb_build_object(
+    'now', now(),
+    'me', (select jsonb_build_object('id', user_id, 'name', name, 'email', email) from public.staff where user_id = auth.uid()),
+    'v', (select (extract(epoch from updated_at) * 1000)::bigint from public.shop where id = 1),
+    'shop', (select data from public.shop where id = 1),
+    'prints', coalesce((select jsonb_agg(p.data || jsonb_build_object('id', p.id, 'soldOut', p.sold_out, 'hidden', p.hidden) order by p.spot, p.created_at) from public.prints p), '[]'::jsonb),
+    'discounts', coalesce((select jsonb_agg(to_jsonb(d) order by d.created_at desc) from public.discounts d), '[]'::jsonb),
+    'orders', coalesce((select jsonb_agg(public.order_json(o, false) order by o.created_at desc) from (select * from public.orders order by created_at desc limit 1500) o), '[]'::jsonb),
+    'staff', coalesce((select jsonb_agg(jsonb_build_object('id', user_id, 'name', name, 'email', email) order by created_at) from public.staff), '[]'::jsonb),
+    'invites', coalesce((select jsonb_agg(jsonb_build_object('name', name, 'expires', expires_at, 'reset', for_user is not null) order by created_at desc) from public.invites where used_at is null and expires_at > now()), '[]'::jsonb));
+end $$;
+
+-- move an order along, stamp it paid, set the final price, say it can't be made, write a note
+create or replace function public.set_order(p_id bigint, p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare r public.orders%rowtype;
+begin
+  perform public.must_be_staff();
+  update public.orders o set
+    status = coalesce(p ->> 'status', o.status),
+    paid_at = case when p ? 'paid' then case when (p ->> 'paid')::boolean then coalesce(o.paid_at, now()) end when p ->> 'status' = 'paid' then coalesce(o.paid_at, now()) when p ->> 'status' = 'new' then null else o.paid_at end,
+    total = coalesce((p ->> 'total')::int, o.total), quoted = o.quoted or p ? 'total',
+    note = left(coalesce(p ->> 'note', o.note), 1000),
+    cash = case when p ? 'cash' then coalesce((p ->> 'cash')::boolean, o.cash) else o.cash end,
+    -- "we can't make it", and what the shop says to them on their order page. Both go when an order is opened again.
+    cant = case when p ? 'cant' then coalesce((p ->> 'cant')::boolean, false) when p ? 'status' and p ->> 'status' <> 'cancelled' then false else o.cant end,
+    reply = case when p ? 'reply' then left(btrim(coalesce(p ->> 'reply', '')), 300) when p ? 'status' and p ->> 'status' <> 'cancelled' and o.status = 'cancelled' then '' else o.reply end,
+    closed_at = case when p ->> 'status' in ('done', 'cancelled') then coalesce(o.closed_at, now()) when p ? 'status' then null else o.closed_at end,
+    updated_at = now()
+  where o.id = p_id returning * into r;
+  if not found then raise exception 'gone'; end if;
+  return public.order_json(r, true);
+end $$;
+
+-- settings. Changing the number that orders go to needs a password typed in the last 10 minutes.
+create or replace function public.save_shop(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare old jsonb; fresh boolean; keep jsonb;
+begin
+  perform public.must_be_staff();
+  select data into old from public.shop where id = 1 for update;
+  select jsonb_object_agg(k, v) into keep from jsonb_each(p) e (k, v) where k in ('whatsapp', 'pay', 'cash', 'testing', 'deliver', 'delivery', 'material', 'fees', 'sizes', 'filament', 'open', 'closedNote', 'sampleNote', 'wipeDays');
+  if keep is null then return old; end if;
+  if keep ? 'whatsapp' and keep ->> 'whatsapp' is distinct from old ->> 'whatsapp' then
+    select coalesce(max((a ->> 'timestamp')::bigint), 0) > extract(epoch from now()) - 600 into fresh from jsonb_array_elements(coalesce(auth.jwt() -> 'amr', '[]')) a where a ->> 'method' = 'password';
+    if not coalesce(fresh, false) then raise exception 'password_again'; end if;
+    if keep ->> 'whatsapp' !~ '^(\d{9,15})?$' then raise exception 'bad_number'; end if;
+  end if;
+  update public.shop set data = old || keep, updated_at = clock_timestamp() where id = 1 returning data into old;
+  return old;
+end $$;
+
+-- ---------- who may call what ----------
+revoke execute on all functions in schema public from public, anon, authenticated, service_role;
+grant execute on function public.get_shop(), public.check_discount(text), public.track(uuid), public.place_order(jsonb), public.can_upload(text), public.is_staff() to anon, authenticated;
+grant execute on function public.console(), public.get_order(bigint), public.set_order(bigint, jsonb), public.delete_order(bigint), public.save_print(jsonb), public.delete_print(text), public.sort_prints(text[]),
+  public.save_shop(jsonb), public.save_discount(jsonb), public.delete_discount(uuid), public.make_invite(text, uuid), public.cancel_invites(), public.remove_staff(uuid) to authenticated;
+grant execute on function public.look_invite(text), public.claim_invite(text), public.release_invite(text), public.add_staff(uuid, text, text),
+  public.pay_look(uuid), public.pay_start(uuid, text, int, text), public.pay_find(text), public.pay_done(text, int, text) to service_role;
+
+commit;
+
+-- ============================================================
+--  Part 4 of 4: cash or card at school, filament costs, how many are left, 40 prints at most
+-- ============================================================
+
+begin;
+
+-- filament that was bought, so the panel can work out what each print costs. Only the panel sees these.
+create table if not exists public.buys (
+  id bigint generated always as identity primary key,
+  what text not null default '' check (char_length(what) <= 60),
+  rand numeric(10, 2) not null check (rand between 0 and 100000),
+  grams int not null check (grams between 1 and 100000),
+  bought_on date not null default public.today(),
+  created_at timestamptz not null default now()
+);
+alter table public.buys enable row level security;
+revoke all on public.buys from anon, authenticated;
+
+-- card now means card at school, on the card machine. Paying online is off.
+update public.shop set data = data || jsonb_build_object('card', coalesce((data ->> 'card')::boolean, true), 'pay', false, 'extra', coalesce((data ->> 'extra')::numeric, 0)), updated_at = now() where id = 1;
+
+-- how many of each print are left. Empty means no limit.
+alter table public.prints add column if not exists stock int check (stock is null or stock between 0 and 100000);
+
+create or replace function public.place_order(o jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare
+  s jsonb; head jsonb; knocker text; who jsonb := o -> 'who'; v_kid text; v_name text; v_phone text; v_deliver boolean := false; v_cash boolean := false; v_address jsonb;
+  it jsonb; p public.prints%rowtype; sz jsonb; n int; q int; price int; colour jsonb; texts jsonb; v_items jsonb := '[]'; b jsonb := o -> 'build'; v_build jsonb;
+  sub int := 0; off_ int := 0; del int := 0; d public.discounts%rowtype; v_ref text; v_upload uuid; cm numeric; top numeric; fee int; huge boolean := false; done public.orders%rowtype; tries int := 0; v_want jsonb := '{}'; w record; v_total int := 0;
+begin
+  select data into s from public.shop where id = 1;
+  if s is null then raise exception 'no_shop'; end if;
+  if not coalesce((s ->> 'open')::boolean, true) then raise exception 'closed'; end if;
+
+  -- not too many from one place
+  head := coalesce(nullif(current_setting('request.headers', true), ''), '{}')::jsonb;
+  knocker := encode(sha256(convert_to(coalesce(head ->> 'cf-connecting-ip', split_part(head ->> 'x-forwarded-for', ',', 1), 'local') || public.today()::text, 'UTF8')), 'hex');
+  delete from public.knocks where at < now() - interval '1 day';
+  if (select count(*) from public.knocks k where k.who = knocker and k.at > now() - interval '1 hour') >= 20 or (select count(*) from public.knocks) >= 500 then raise exception 'slow_down'; end if;
+  insert into public.knocks (who) values (knocker);
+
+  -- their first name, the number we WhatsApp, and that it's OK to use them for this order
+  v_kid := left(btrim(split_part(btrim(coalesce(who ->> 'kid', '')), ' ', 1)), 30);
+  v_name := left(btrim(coalesce(who ->> 'name', '')), 60);
+  v_phone := left(btrim(coalesce(who ->> 'phone', '')), 24);
+  if char_length(v_kid) < 1 or not coalesce((who ->> 'ok')::boolean, false) then raise exception 'bad_details'; end if;   -- ok = they ticked the box
+  if regexp_replace(v_phone, '[^0-9+]', '', 'g') !~ '^(0\d{9}|\+?27\d{9}|\+\d{9,15})$' then raise exception 'bad_details'; end if;
+
+  -- everyone pays at school: cash, or card on the shop's card machine
+  if o ? 'pay' then
+    if coalesce(o ->> 'pay', '') not in ('cash', 'card') then raise exception 'bad_order'; end if;
+    v_cash := o ->> 'pay' = 'cash';
+  else
+    v_cash := coalesce(o -> 'cash' = 'true'::jsonb, false);
+  end if;
+  if v_cash and not coalesce((s ->> 'cash')::boolean, false) then raise exception 'no_cash'; end if;
+  if not v_cash and not coalesce((s ->> 'card')::boolean, true) then raise exception 'no_card'; end if;
+
+  if o ->> 'kind' = 'cart' then
+    if jsonb_typeof(o -> 'items') is distinct from 'array' or jsonb_array_length(o -> 'items') not between 1 and 30 then raise exception 'bad_order'; end if;
+    for it in select * from jsonb_array_elements(o -> 'items') loop
+      select * into p from public.prints x where x.id = it ->> 'id' and not x.hidden for update;
+      if not found then raise exception 'gone' using detail = coalesce(left(it ->> 'id', 48), ''); end if;
+      if p.sold_out or p.stock = 0 then raise exception 'sold_out' using detail = p.data ->> 'name', hint = p.id; end if;
+      n := coalesce((it ->> 'size')::int, -1); sz := case when n >= 0 then p.data -> 'sizes' -> n end;
+      if sz is null then raise exception 'gone' using detail = p.data ->> 'name', hint = p.id; end if;
+      q := least(case when p.stock is null then 20 else 100000 end, greatest(1, coalesce((it ->> 'qty')::int, 1))); price := (sz ->> 'price')::int;
+      v_want := v_want || jsonb_build_object(p.id, coalesce((v_want ->> p.id)::int, 0) + q); v_total := v_total + q;
+      select f into colour from jsonb_array_elements(s -> 'filament') f where f ->> 'id' = it ->> 'fil' limit 1;
+      select coalesce(jsonb_agg(left(t.x, 40) order by t.i), '[]') into texts from jsonb_array_elements_text(coalesce(it -> 'text', '[]')) with ordinality t (x, i) where t.i <= 4;
+      v_items := v_items || jsonb_build_object('id', p.id, 'name', p.data ->> 'name', 'fil', left(coalesce(it ->> 'fil', ''), 40), 'colour', coalesce(colour ->> 'name', ''), 'hex', coalesce(colour ->> 'hex', ''),
+        'size', sz ->> 'name', 'cm', (sz ->> 'cm')::numeric, 'qty', q, 'text', texts, 'price', price, 'total', price * q);
+      sub := sub + price * q;
+    end loop;
+    -- 40 prints at most in one order, and never more than are left
+    if v_total > 40 then raise exception 'too_many'; end if;
+    for w in select x.id, x.data ->> 'name' as name, x.stock, (v_want ->> x.id)::int as want from public.prints x where v_want ? x.id and x.stock is not null loop
+      if w.want > w.stock then raise exception 'not_enough' using detail = w.name, hint = w.id; end if;
+    end loop;
+    if who ->> 'how' = 'deliver' then
+      if not coalesce((s ->> 'deliver')::boolean, false) then raise exception 'no_delivery'; end if;
+      v_deliver := true; del := coalesce((s ->> 'delivery')::int, 0);
+      v_address := jsonb_build_object('street', left(btrim(coalesce(who ->> 'street', '')), 120), 'suburb', left(btrim(coalesce(who ->> 'suburb', '')), 60), 'town', left(btrim(coalesce(who ->> 'town', '')), 60), 'code', left(btrim(coalesce(who ->> 'code', '')), 10));
+      if char_length(v_address ->> 'street') < 4 or char_length(v_address ->> 'town') < 2 then raise exception 'bad_details'; end if;
+    end if;
+
+  elsif o ->> 'kind' = 'build' then
+    if coalesce(b ->> 'how', '') not in ('draw', 'words', 'file', 'link') then raise exception 'bad_order'; end if;
+    if b ->> 'how' = 'words' and char_length(btrim(coalesce(b ->> 'idea', ''))) < 8 then raise exception 'bad_order'; end if;
+    if b ->> 'how' = 'draw' and coalesce(b ->> 'doodle', '') !~ '^[A-Za-z0-9_-]{8,}$' then raise exception 'bad_order'; end if;
+    -- links only from known 3D design sites: a kid opens these
+    if b ->> 'how' = 'link' and (char_length(coalesce(b ->> 'link', '')) > 300 or coalesce(b ->> 'link', '') !~* '^https://([a-z0-9-]+\.)*(tinkercad\.com|printables\.com|makerworld\.com|thingiverse\.com|thangs\.com|cults3d\.com|myminifactory\.com|crealitycloud\.com|sketchfab\.com)/[^[:space:]<>"]*$') then raise exception 'bad_link'; end if;
+    if octet_length(coalesce(b ->> 'doodle', '')) > 90000 then raise exception 'bad_order'; end if;
+    q := least(20, greatest(1, coalesce((b ->> 'qty')::int, 1))); n := coalesce((b ->> 'size')::int, -1);
+    top := (s -> 'sizes' -> -1 ->> 'cm')::numeric;
+    if n >= 0 then sz := s -> 'sizes' -> n; cm := (sz ->> 'cm')::numeric;
+    else  -- the size the customer's own file already is
+      cm := round(least(200, greatest(0.1, coalesce((b ->> 'cm')::numeric, 1))), 1); huge := cm > top + 0.05;
+      select z into sz from jsonb_array_elements(s -> 'sizes') with ordinality t (z, i) where cm <= (z ->> 'cm')::numeric + 0.05 order by t.i limit 1; sz := coalesce(sz, s -> 'sizes' -> -1);
+    end if;
+    if sz is null then raise exception 'bad_order'; end if;
+    fee := coalesce((s -> 'fees' ->> case when b ->> 'how' = 'words' then 'idea' else 'design' end)::int, 0);
+    price := (sz ->> 'price')::int; sub := price * q + fee; v_upload := gen_random_uuid();
+    v_build := jsonb_strip_nulls(jsonb_build_object('how', b ->> 'how', 'idea', nullif(left(btrim(coalesce(b ->> 'idea', '')), 600), ''), 'doodle', case when b ->> 'how' = 'draw' then b ->> 'doodle' end,
+      'file', case when b ->> 'how' = 'file' then left(b ->> 'file', 120) end, 'dims', case when b ->> 'how' = 'file' then left(b ->> 'dims', 60) end, 'link', case when b ->> 'how' = 'link' then b ->> 'link' end, 'picture', case when b ->> 'how' = 'words' then left(b ->> 'picture', 120) end,
+      'size', case when n >= 0 then sz ->> 'name' else 'Same as the file' end, 'cm', cm, 'huge', case when huge then true end, 'qty', q, 'colour', left(coalesce(b ->> 'colour', ''), 80), 'hex', case when b ->> 'hex' ~ '^#[0-9A-Fa-f]{6}$' then b ->> 'hex' end, 'print', price * q, 'fee', fee));
+  else raise exception 'bad_order'; end if;
+
+  -- a private discount link
+  if coalesce(o ->> 'code', '') <> '' then
+    select * into d from public.discounts x where x.code = o ->> 'code' for update;
+    if not found or not d.live then raise exception 'code_off'; end if;
+    if d.ends_on < public.today() then raise exception 'code_ended'; end if;
+    if d.uses >= d.max_uses then raise exception 'code_used'; end if;
+    off_ := case d.kind when 'percent' then round(sub * d.amount / 100.0)::int else least(d.amount, sub) end;
+    update public.discounts x set uses = x.uses + 1 where x.id = d.id;
+  end if;
+
+  loop
+    tries := tries + 1; v_ref := 'GP-' || (case when tries < 12 then 1000 + floor(random() * 9000) else 10000 + floor(random() * 990000) end)::int;
+    exit when not exists (select 1 from public.orders x where x.ref = v_ref);
+  end loop;
+  insert into public.orders (ref, kind, test, items, build, upload_key, kid, name, phone, address, deliver, subtotal, discount, discount_id, delivery, total, cash)
+    values (v_ref, o ->> 'kind', coalesce((s ->> 'testing')::boolean, true), v_items, v_build, v_upload, v_kid, v_name, v_phone, v_address, v_deliver, sub, off_, d.id, del, sub - off_ + del, v_cash) returning * into done;
+  -- count them off what's left
+  if v_want <> '{}'::jsonb then
+    update public.prints x set stock = x.stock - (v_want ->> x.id)::int, updated_at = now() where v_want ? x.id and x.stock is not null;
+    if found then perform public.touch_shop(); end if;
+  end if;
+  return jsonb_build_object('ref', done.ref, 'key', done.key, 'test', done.test, 'subtotal', done.subtotal, 'discount', done.discount, 'delivery', done.delivery, 'total', done.total, 'upload', done.upload_key, 'cash', done.cash);
+end $$;
+
+create or replace function public.get_shop() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object(
+    'v', (extract(epoch from s.updated_at) * 1000)::bigint,
+    'shop', s.data,
+    'prints', coalesce((select jsonb_agg(p.data || jsonb_build_object('id', p.id, 'soldOut', p.sold_out, 'stock', p.stock) order by p.spot, p.created_at) from public.prints p where not p.hidden), '[]'::jsonb))
+  from public.shop s where s.id = 1
+$$;
+
+create or replace function public.console() returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare days int;
+begin
+  perform public.must_be_staff();
+  -- customers' details don't stay around forever
+  select coalesce((data ->> 'wipeDays')::int, 60) into days from public.shop where id = 1;
+  if days > 0 then
+    update public.orders set kid = '', name = '', phone = '', address = null, note = '', reply = '', wiped = true, updated_at = now() where not wiped and status in ('done', 'cancelled') and closed_at < now() - make_interval(days => days);
+  end if;
+  return jsonb_build_object(
+    'now', now(),
+    'me', (select jsonb_build_object('id', user_id, 'name', name, 'email', email) from public.staff where user_id = auth.uid()),
+    'v', (select (extract(epoch from updated_at) * 1000)::bigint from public.shop where id = 1),
+    'shop', (select data from public.shop where id = 1),
+    'buys', coalesce((select jsonb_agg(to_jsonb(b) order by b.bought_on desc, b.id desc) from (select * from public.buys order by bought_on desc, id desc limit 500) b), '[]'::jsonb),
+    'db', 3,
+    'prints', coalesce((select jsonb_agg(p.data || jsonb_build_object('id', p.id, 'soldOut', p.sold_out, 'hidden', p.hidden, 'stock', p.stock) order by p.spot, p.created_at) from public.prints p), '[]'::jsonb),
+    'discounts', coalesce((select jsonb_agg(to_jsonb(d) order by d.created_at desc) from public.discounts d), '[]'::jsonb),
+    'orders', coalesce((select jsonb_agg(public.order_json(o, false) order by o.created_at desc) from (select * from public.orders order by created_at desc limit 1500) o), '[]'::jsonb),
+    'staff', coalesce((select jsonb_agg(jsonb_build_object('id', user_id, 'name', name, 'email', email) order by created_at) from public.staff), '[]'::jsonb),
+    'invites', coalesce((select jsonb_agg(jsonb_build_object('name', name, 'expires', expires_at, 'reset', for_user is not null) order by created_at desc) from public.invites where used_at is null and expires_at > now()), '[]'::jsonb));
+end $$;
+
+create or replace function public.save_shop(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare old jsonb; fresh boolean; keep jsonb;
+begin
+  perform public.must_be_staff();
+  select data into old from public.shop where id = 1 for update;
+  select jsonb_object_agg(k, v) into keep from jsonb_each(p) e (k, v) where k in ('whatsapp', 'pay', 'cash', 'card', 'extra', 'testing', 'deliver', 'delivery', 'material', 'fees', 'sizes', 'filament', 'open', 'closedNote', 'sampleNote', 'wipeDays');
+  if keep is null then return old; end if;
+  if keep ? 'whatsapp' and keep ->> 'whatsapp' is distinct from old ->> 'whatsapp' then
+    select coalesce(max((a ->> 'timestamp')::bigint), 0) > extract(epoch from now()) - 600 into fresh from jsonb_array_elements(coalesce(auth.jwt() -> 'amr', '[]')) a where a ->> 'method' = 'password';
+    if not coalesce(fresh, false) then raise exception 'password_again'; end if;
+    if keep ->> 'whatsapp' !~ '^(\d{9,15})?$' then raise exception 'bad_number'; end if;
+  end if;
+  update public.shop set data = old || keep, updated_at = clock_timestamp() where id = 1 returning data into old;
+  return old;
+end $$;
+
+create or replace function public.save_print(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare v_id text := p ->> 'id'; d jsonb; r public.prints%rowtype; base text; has_stock boolean := p ? 'stock';
+  v_stock int := case when jsonb_typeof(p -> 'stock') = 'number' then least(100000, greatest(0, round((p ->> 'stock')::numeric)::int)) end;
+begin
+  perform public.must_be_staff();
+  if char_length(btrim(coalesce(p ->> 'name', ''))) not between 1 and 40 then raise exception 'needs_name'; end if;
+  if jsonb_typeof(p -> 'sizes') is distinct from 'array' or jsonb_array_length(p -> 'sizes') not between 1 and 8 then raise exception 'needs_size'; end if;
+  if exists (select 1 from jsonb_array_elements(p -> 'sizes') z where coalesce((z ->> 'price')::numeric, -1) not between 0 and 100000 or coalesce((z ->> 'cm')::numeric, 0) not between 0.1 and 300) then raise exception 'bad_size'; end if;
+  d := p - 'id' - 'hidden' - 'soldOut' - 'stock'; if octet_length(d::text) > 20000 then raise exception 'too_big'; end if;
+  if v_id is null then
+    base := left(btrim(regexp_replace(lower(p ->> 'name'), '[^a-z0-9]+', '-', 'g'), '-'), 36); if base = '' then base := 'print'; end if; v_id := base;
+    while exists (select 1 from public.prints where id = v_id) loop v_id := base || '-' || substr(md5(random()::text), 1, 5); end loop;
+    insert into public.prints (id, data, spot, hidden, sold_out, stock) values (v_id, d, coalesce((select max(spot) + 1 from public.prints), 0), coalesce((p ->> 'hidden')::boolean, false), coalesce((p ->> 'soldOut')::boolean, false), v_stock) returning * into r;
+  else
+    update public.prints set data = d, hidden = coalesce((p ->> 'hidden')::boolean, hidden), sold_out = coalesce((p ->> 'soldOut')::boolean, sold_out), stock = case when has_stock then v_stock else stock end, updated_at = now() where id = v_id returning * into r;
+    if not found then raise exception 'gone'; end if;
+  end if;
+  perform public.touch_shop();
+  return r.data || jsonb_build_object('id', r.id, 'soldOut', r.sold_out, 'hidden', r.hidden, 'stock', r.stock);
+end $$;
+
+create or replace function public.set_order(p_id bigint, p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare r public.orders%rowtype; was text;
+begin
+  perform public.must_be_staff();
+  select status into was from public.orders where id = p_id for update;
+  update public.orders o set
+    status = coalesce(p ->> 'status', o.status),
+    paid_at = case when p ? 'paid' then case when (p ->> 'paid')::boolean then coalesce(o.paid_at, now()) end when p ->> 'status' = 'paid' then coalesce(o.paid_at, now()) when p ->> 'status' = 'new' then null else o.paid_at end,
+    total = coalesce((p ->> 'total')::int, o.total), quoted = o.quoted or p ? 'total',
+    note = left(coalesce(p ->> 'note', o.note), 1000),
+    cash = case when p ? 'cash' then coalesce((p ->> 'cash')::boolean, o.cash) else o.cash end,
+    -- "we can't make it", and what the shop says to them on their order page. Both go when an order is opened again.
+    cant = case when p ? 'cant' then coalesce((p ->> 'cant')::boolean, false) when p ? 'status' and p ->> 'status' <> 'cancelled' then false else o.cant end,
+    reply = case when p ? 'reply' then left(btrim(coalesce(p ->> 'reply', '')), 300) when p ? 'status' and p ->> 'status' <> 'cancelled' and o.status = 'cancelled' then '' else o.reply end,
+    closed_at = case when p ->> 'status' in ('done', 'cancelled') then coalesce(o.closed_at, now()) when p ? 'status' then null else o.closed_at end,
+    updated_at = now()
+  where o.id = p_id returning * into r;
+  if not found then raise exception 'gone'; end if;
+  if r.kind = 'cart' and (r.status = 'cancelled') <> (was = 'cancelled') then
+    update public.prints x set stock = greatest(0, x.stock + case when r.status = 'cancelled' then w.q else -w.q end), updated_at = now()
+      from (select i ->> 'id' as id, sum(coalesce((i ->> 'qty')::int, 0)) as q from jsonb_array_elements(r.items) i group by 1) w where x.id = w.id and x.stock is not null;
+    perform public.touch_shop();
+  end if;
+  return public.order_json(r, true);
+end $$;
+
+create or replace function public.delete_order(p_id bigint) returns void
+language plpgsql volatile security definer set search_path = '' as $$
+declare r public.orders%rowtype;
+begin
+  perform public.must_be_staff();
+  delete from public.orders where id = p_id returning * into r;
+  -- an order that was never handed over or cancelled gives its prints back
+  if found and r.kind = 'cart' and r.status not in ('done', 'cancelled') then
+    update public.prints x set stock = x.stock + w.q, updated_at = now()
+      from (select i ->> 'id' as id, sum(coalesce((i ->> 'qty')::int, 0)) as q from jsonb_array_elements(r.items) i group by 1) w where x.id = w.id and x.stock is not null;
+    perform public.touch_shop();
+  end if;
+end $$;
+
+create or replace function public.add_buy(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare r public.buys%rowtype;
+begin
+  perform public.must_be_staff();
+  if coalesce((p ->> 'rand')::numeric, -1) not between 0 and 100000 or coalesce((p ->> 'grams')::numeric, 0) not between 1 and 100000 then raise exception 'bad_buy'; end if;
+  insert into public.buys (what, rand, grams, bought_on)
+    values (left(btrim(coalesce(p ->> 'what', '')), 60), round((p ->> 'rand')::numeric, 2), round((p ->> 'grams')::numeric)::int, least(public.today(), coalesce(nullif(p ->> 'on', '')::date, public.today())))
+    returning * into r;
+  return to_jsonb(r);
+end $$;
+
+create or replace function public.delete_buy(p_id bigint) returns void
+language plpgsql volatile security definer set search_path = '' as $$
+begin perform public.must_be_staff(); delete from public.buys where id = p_id; end $$;
+
+-- ---------- who may call what ----------
+revoke execute on all functions in schema public from public, anon, authenticated, service_role;
+grant execute on function public.get_shop(), public.check_discount(text), public.track(uuid), public.place_order(jsonb), public.can_upload(text), public.is_staff() to anon, authenticated;
+grant execute on function public.console(), public.get_order(bigint), public.set_order(bigint, jsonb), public.delete_order(bigint), public.save_print(jsonb), public.delete_print(text), public.sort_prints(text[]),
+  public.save_shop(jsonb), public.add_buy(jsonb), public.delete_buy(bigint), public.save_discount(jsonb), public.delete_discount(uuid), public.make_invite(text, uuid), public.cancel_invites(), public.remove_staff(uuid) to authenticated;
+grant execute on function public.look_invite(text), public.claim_invite(text), public.release_invite(text), public.add_staff(uuid, text, text),
+  public.pay_look(uuid), public.pay_start(uuid, text, int, text), public.pay_find(text), public.pay_done(text, int, text) to service_role;
+
+commit;

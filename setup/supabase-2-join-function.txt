@@ -1,0 +1,53 @@
+// Turns a one-time link into a login. The only way to get into the console.
+// The link's secret never gets stored: the database only knows its fingerprint.
+const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, apikey, content-type, x-client-info", "access-control-allow-methods": "POST, OPTIONS" };
+const say = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { ...cors, "content-type": "application/json" } });
+const TOO_EASY = ["password", "12345678", "123456789", "1234567890", "qwertyuiop", "iloveyou", "gooner", "goober", "11111111", "00000000"];
+
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  if (req.method !== "POST") return say(405, { error: "bad_request" });
+  const url = Deno.env.get("SUPABASE_URL")!;
+  const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") || "{}").default;
+  const head: Record<string, string> = { apikey: key, "content-type": "application/json", ...(key?.startsWith("sb_") ? {} : { authorization: `Bearer ${key}` }) };
+  const rpc = async (fn: string, args: unknown) => { const r = await fetch(`${url}/rest/v1/rpc/${fn}`, { method: "POST", headers: head, body: JSON.stringify(args) }); if (!r.ok) throw new Error(`${fn} ${r.status}`); const t = await r.text(); return t ? JSON.parse(t) : null; };
+  // someone who was taken off the list and is invited again keeps their old login, with the new password.
+  // It never touches the login of anyone who is on the list right now.
+  const comeBack = async (mail: string, pw: string) => {
+    const all = await fetch(`${url}/auth/v1/admin/users?page=1&per_page=1000`, { headers: head }); if (!all.ok) return null;
+    const old = ((await all.json()).users || []).find((x: { email?: string }) => (x.email || "").toLowerCase() === mail); if (!old) return null;
+    const on = await fetch(`${url}/rest/v1/staff?select=user_id&user_id=eq.${old.id}`, { headers: head }); if (!on.ok || (await on.json()).length) return null;
+    const r = await fetch(`${url}/auth/v1/admin/users/${old.id}`, { method: "PUT", headers: head, body: JSON.stringify({ password: pw, email_confirm: true }) }); return r.ok ? old : null;
+  };
+  try {
+    const { secret, email, password, look } = await req.json().catch(() => ({}));
+    if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) return say(400, { error: "bad_link" });
+    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+    if (look) { const i = await rpc("look_invite", { p_hash: hash }); return i ? say(200, { name: i.name, reset: !!i.for_user }) : say(404, { error: "bad_link" }); }
+
+    const pw = String(password || ""), mail = String(email || "").trim().toLowerCase();
+    if (pw.length < 8 || pw.length > 72 || TOO_EASY.some((w) => pw.toLowerCase() === w)) return say(400, { error: "weak_password" });
+    const invite = await rpc("claim_invite", { p_hash: hash });           // from here on nobody else can use this link
+    if (!invite) return say(404, { error: "bad_link" });
+    const undo = () => rpc("release_invite", { p_hash: hash });
+
+    if (invite.for_user) {
+      const r = await fetch(`${url}/auth/v1/admin/users/${invite.for_user}`, { method: "PUT", headers: head, body: JSON.stringify({ password: pw }) });
+      if (!r.ok) { await undo(); return say(400, { error: "weak_password" }); }
+      return say(200, { ok: true, email: (await r.json()).email });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(mail) || mail.length > 200) { await undo(); return say(400, { error: "bad_email" }); }
+    const r = await fetch(`${url}/auth/v1/admin/users`, { method: "POST", headers: head, body: JSON.stringify({ email: mail, password: pw, email_confirm: true }) });
+    let user = r.ok ? await r.json() : null;
+    if (!user) {
+      const e = JSON.stringify(await r.json().catch(() => ({}))), had = /exist|registered/i.test(e); if (had) user = await comeBack(mail, pw);
+      if (!user) { await undo(); return say(400, { error: had ? "email_taken" : /password/i.test(e) ? "weak_password" : "bad_email" }); }
+    }
+    await rpc("add_staff", { p_user: user.id, p_name: invite.name, p_email: mail });
+    return say(200, { ok: true, email: mail });
+  } catch (e) {
+    console.error(e);
+    return say(500, { error: "server" });
+  }
+});
